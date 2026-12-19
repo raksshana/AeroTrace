@@ -12,7 +12,11 @@ Noise assumptions (documented here because they define the experiment):
   ``imu.noise_std`` (m/s^2). A datasheet usually gives a noise *density*
   ``n_a`` in (m/s^2)/sqrt(Hz); the equivalent per-sample std at sample rate
   ``f`` is ``n_a * sqrt(f)``.
-* An optional constant accelerometer bias ``imu.bias`` (m/s^2) can be added.
+* An optional accelerometer bias can be added: initial value ``imu.bias``
+  (m/s^2), optionally drifting as a random walk with intensity
+  ``imu.bias_rw_std`` (m/s^2/sqrt(s)): each IMU step the bias changes by
+  ``N(0, bias_rw_std^2 * dt)`` per axis, so after time T its std is
+  ``bias_rw_std * sqrt(T)``. 0 (the default) means a constant bias.
 * Position-fix noise is zero-mean, white, Gaussian, independent between axes
   and between fixes, with standard deviation ``position_fix.noise_std`` (m).
 * The initial estimate error is Gaussian with independent per-component
@@ -112,7 +116,8 @@ class TimingConfig:
 @dataclass(frozen=True)
 class ImuConfig:
     noise_std: float  # m/s^2, per sample, per axis
-    bias: tuple[float, float] = (0.0, 0.0)  # m/s^2
+    bias: tuple[float, float] = (0.0, 0.0)  # m/s^2, initial bias b(0)
+    bias_rw_std: float = 0.0  # m/s^2/sqrt(s), bias random-walk intensity (0 = constant)
 
 
 @dataclass(frozen=True)
@@ -267,7 +272,7 @@ def config_from_dict(d: dict[str, Any]) -> ScenarioConfig:
         raise ConfigError("'seed' must be a non-negative integer")
     timing = _parse_timing(d["timing"])
 
-    imu_d = _take(d["imu"], {"noise_std", "bias"}, "imu")
+    imu_d = _take(d["imu"], {"noise_std", "bias", "bias_rw_std"}, "imu")
     fix_d = _take(d["position_fix"], {"noise_std"}, "position_fix")
     init_d = _take(d["initial"], {"position_std", "velocity_std"}, "initial")
 
@@ -278,6 +283,7 @@ def config_from_dict(d: dict[str, Any]) -> ScenarioConfig:
         imu=ImuConfig(
             noise_std=_nonneg(imu_d["noise_std"], "imu.noise_std"),
             bias=_vec2(imu_d.get("bias", (0, 0)), "imu.bias"),
+            bias_rw_std=_nonneg(imu_d.get("bias_rw_std", 0.0), "imu.bias_rw_std"),
         ),
         position_fix=PositionFixConfig(
             noise_std=_nonneg(fix_d["noise_std"], "position_fix.noise_std"),

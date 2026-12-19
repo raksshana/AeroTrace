@@ -344,10 +344,12 @@ There are two independent sources.
    the true velocity and position smaller than the raw-accelerometer
    prediction. A test checks this closed form against numerical integration.
 
-The simulator's bias is constant, so the matched setting is
+When the simulated bias is constant, the matched setting is
 `bias_rw_std = 0`. Real biases wander with temperature and time, and a real
 filter needs `bias_rw_std > 0`. With 0, the bias uncertainty only ever
-shrinks, which would make the filter overconfident if the bias drifted.
+shrinks, so the filter becomes overconfident if the bias drifts. This is
+measured in `experiments.md` ("Drifting accelerometer bias"), where the
+simulator can also make the bias drift (`imu.bias_rw_std`).
 
 ### Initialization
 

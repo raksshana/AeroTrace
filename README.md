@@ -47,6 +47,12 @@ Accelerometer-bias sweep, comparing the plain filter with the bias-estimating fi
 .venv/bin/python -m aerotrace.experiments.bias_sweep --config configs/synthetic_outage.yaml --trials 200
 ```
 
+Drifting-bias sweep (plain filter, bias filter assuming a constant bias, and bias filter modeling drift):
+
+```bash
+.venv/bin/python -m aerotrace.experiments.drift_sweep --config configs/synthetic_outage.yaml --trials 200
+```
+
 ## Layout
 
 | Path | Contents |

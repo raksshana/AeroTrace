@@ -64,12 +64,15 @@ class GroundTruth:
         position: (N, 2) true position [x, y] in m.
         velocity: (N, 2) true velocity [vx, vy] in m/s.
         acceleration: (N, 2) true acceleration [ax, ay] in m/s^2.
+        accel_bias: (N, 2) true accelerometer bias at each sample (m/s^2),
+            or None if not yet simulated. Evaluation-only, like all truth.
     """
 
     t_ns: IntArray
     position: FloatArray
     velocity: FloatArray
     acceleration: FloatArray
+    accel_bias: FloatArray | None = None
 
     def __post_init__(self) -> None:
         _check_times(self.t_ns, "GroundTruth")
@@ -78,6 +81,9 @@ class GroundTruth:
         _check_xy(self.velocity, n, "GroundTruth.velocity")
         _check_xy(self.acceleration, n, "GroundTruth.acceleration")
         _freeze(self.t_ns, self.position, self.velocity, self.acceleration)
+        if self.accel_bias is not None:
+            _check_xy(self.accel_bias, n, "GroundTruth.accel_bias")
+            _freeze(self.accel_bias)
 
     @property
     def t(self) -> FloatArray:

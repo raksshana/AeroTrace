@@ -8,6 +8,7 @@ into independent child streams, one per noise source, in a **fixed order**:
     0: accelerometer noise
     1: position-fix noise
     2: initial-estimate error
+    3: accelerometer-bias random walk
 
 ``SeedSequence.spawn`` produces statistically independent streams, so e.g.
 changing the accelerometer noise level does not change the position-fix noise
@@ -16,16 +17,22 @@ draws. Do not reorder these; add new noise sources at the end.
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 
 from aerotrace.config import ScenarioConfig
 from aerotrace.simulation.initialization import sample_initial_estimate
 from aerotrace.simulation.outages import apply_outages
-from aerotrace.simulation.sensors import simulate_accelerometer, simulate_position_fixes
+from aerotrace.simulation.sensors import (
+    simulate_accelerometer,
+    simulate_bias,
+    simulate_position_fixes,
+)
 from aerotrace.simulation.trajectory import AnalyticTrajectory, make_time_grid
 from aerotrace.types import EstimatorInputs, Scenario
 
-_STREAM_ORDER = ("imu", "position_fix", "initial")
+_STREAM_ORDER = ("imu", "position_fix", "initial", "bias_walk")
 
 
 def make_rngs(seed: int) -> dict[str, np.random.Generator]:
@@ -42,7 +49,14 @@ def build_scenario(config: ScenarioConfig) -> Scenario:
     t_ns = make_time_grid(timing.num_imu_samples, timing.imu_dt_ns)
     truth = AnalyticTrajectory(config.trajectory).sample(t_ns)
 
-    imu = simulate_accelerometer(truth, config.imu.noise_std, config.imu.bias, rngs["imu"])
+    bias = simulate_bias(t_ns, config.imu.bias, config.imu.bias_rw_std, rngs["bias_walk"])
+    truth = dataclasses.replace(truth, accel_bias=bias)  # recorded for evaluation only
+    imu = simulate_accelerometer(
+        truth,
+        config.imu.noise_std,
+        config.imu.bias if config.imu.bias_rw_std == 0.0 else bias,
+        rngs["imu"],
+    )
     all_fixes = simulate_position_fixes(
         truth, timing.fix_decimation, config.position_fix.noise_std, rngs["position_fix"]
     )

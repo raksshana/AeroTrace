@@ -260,3 +260,103 @@ matched (`bias_rw_std` = 0). A real bias drifts, which needs
 available. That case, and mismatched noise settings, are not yet tested.
 The 30 s outage begins after 40 s of good fixes; a shorter learning period
 would leave a larger residual bias.
+
+---
+
+## Drifting accelerometer bias
+
+**Question:** the previous experiments used a perfectly constant bias. What
+happens when the bias drifts over time, as real biases do?
+
+**Setup:** `configs/synthetic_outage.yaml`. The bias starts at 0.02 m/s²
+(30° from east) and drifts as a random walk with intensity
+σ_rw ∈ {0, 0.001, 0.003, 0.01} m/s²/√s: after time T its spread is
+σ_rw·√T, which is 0, 0.0055, 0.016 and 0.055 m/s² over the 30 s outage.
+The same 200 seeds are used at every level. The walk's steps come from their
+own random stream, so the white noise and fixes are identical across
+levels. Three filters see the same data:
+
+- **Plain KF:** state [p, v], no bias model.
+- **Bias KF, constant model:** state [p, v, b] with `bias_rw_std = 0`.
+- **Bias KF, drift model:** the same filter with `bias_rw_std = σ_rw`. It
+  knows how fast the bias *can* wander, never its actual values.
+
+```bash
+.venv/bin/python -m aerotrace.experiments.drift_sweep --config configs/synthetic_outage.yaml \
+    --drift 0 0.001 0.003 0.01 --trials 200
+```
+
+Outputs go to `results/drift_sweep/`: `sweep.json`, `ensemble.npz`,
+`drift_comparison.png`, `drift_summary.png`, and `drift_tracking.png` (a
+single-seed illustration, not a statistic).
+
+### Results (measured, 200 seeds per level, mean ± std across seeds)
+
+Measured on 2026-12-19. Runs are deterministic, and `sweep.json` records the
+git commit.
+
+| Drift σ_rw (m/s²/√s) | Filter | Error at outage end (m) | Reported 1σ at outage end (m) | RMSE with fixes (m) | Mean NEES during outage | 95 % containment during outage | Bias NEES at outage start (ideal 2) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | plain | 24.22 ± 1.66 | 2.30 | 6.24 | 469 | 0.001 | — |
+| 0 | bias, constant model | 7.86 ± 3.95 | 8.92 | 1.34 | 3.92 | 0.958 | 1.89 |
+| 0 | bias, drift model | 7.86 ± 3.95 | 8.92 | 1.34 | 3.92 | 0.958 | 1.89 |
+| 0.001 | plain | 24.54 ± 6.26 | 2.30 | 6.54 | 524 | 0.003 | — |
+| 0.001 | bias, constant model | 8.72 ± 4.76 | 8.92 | 1.60 | 6.56 | 0.929 | 3.30 |
+| 0.001 | bias, drift model | 8.72 ± 4.76 | 9.93 | 1.43 | 3.93 | 0.942 | 2.00 |
+| 0.003 | plain | 30.71 ± 15.44 | 2.30 | 9.87 | 1069 | 0.024 | — |
+| 0.003 | bias, constant model | 14.03 ± 7.37 | 8.92 | 2.89 | 28.1 | 0.754 | 13.6 |
+| 0.003 | bias, drift model | 13.75 ± 7.12 | 15.49 | 1.54 | 3.97 | 0.951 | 2.00 |
+| 0.01 | plain | 76.88 ± 41.77 | 2.30 | 27.81 | 7546 | 0.014 | — |
+| 0.01 | bias, constant model | 39.08 ± 20.26 | 8.92 | 8.53 | 273 | 0.261 | 128 |
+| 0.01 | bias, drift model | 32.42 ± 16.79 | 36.71 | 1.74 | 3.99 | 0.945 | 1.96 |
+
+At σ_rw = 0 the two bias filters are the same filter, so their rows are
+identical. That row also reproduces the constant-bias experiment at
+b = 0.02 m/s².
+
+### Findings
+
+1. **A filter that assumes a constant bias becomes overconfident once the
+   bias drifts.** Its mean NEES during the outage rises from 3.9 to 273 as
+   drift increases, and its *bias* NEES reaches 128 (ideal 2). The cause:
+   with `bias_rw_std = 0`, every fix shrinks its bias uncertainty and
+   nothing ever grows it again. It soon believes it knows the bias almost
+   exactly, gives new evidence almost no weight, and its estimate stops
+   following the true bias (visible in `drift_tracking.png`). The damage
+   continues even while fixes are available: its RMSE with fixes rises from
+   1.34 m to 8.53 m, and its NEES keeps growing after the outage instead of
+   recovering.
+
+2. **Modeling the drift rate keeps the filter honest at every level.** Mean
+   NEES during the outage is 3.92–3.99 and bias NEES is 1.89–2.00, against
+   ideal values of 4 and 2. Because it expects the bias to wander, its bias
+   uncertainty never collapses, so it keeps learning. Its RMSE with fixes
+   stays at 1.34–1.74 m.
+
+3. **No filter can prevent the error during the outage itself.** Once fixes
+   stop, nothing observes the bias, and it keeps moving. At σ_rw = 0.01 the
+   drift-model filter is still 32 m off at the end of the outage, only
+   modestly better than the constant-model filter (39 m). The difference is
+   in *honesty*: the drift-model filter reports 1σ = 36.7 m, while the
+   constant-model filter reports 8.92 m at every drift level. A navigation
+   system can act on a large but truthful uncertainty, for example by
+   warning or by switching sensors. It cannot act on a small, false one.
+
+4. **The plain filter is overconfident at every level,** as in the
+   constant-bias experiment, and its errors grow with drift (77 m at the
+   end of the outage at σ_rw = 0.01).
+
+5. **The simulation check passes.** With the bias drawn from the prior and
+   drifting at the filter's assumed rate, the 6-state NEES averages 6
+   before, during and after an outage (unit test
+   `test_matched_drift_model_is_consistent`). This verifies the bias
+   random-walk process noise (`estimation_math.md` §11) inside a running
+   filter, beyond the earlier check against numerical integration.
+
+**Limits.** The drift-model filter is told the true drift intensity
+(matched). In practice σ_rw must be estimated, for example from an Allan
+variance analysis of the sensor, and getting it wrong in either direction
+was not tested here. The simulated bias jumps at each 10 ms step, while the
+filter models continuous drift; this difference is negligible at 100 Hz.
+The drift is a pure random walk, with no temperature-dependent or
+systematic component.

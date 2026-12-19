@@ -7,7 +7,9 @@ how many draws one sensor makes cannot change another sensor's noise.
 
 Measurement models (see ``aerotrace.config`` for the noise assumptions)::
 
-    accelerometer:  a_meas[k] = a_true(t_k) + b + w_k,   w_k ~ N(0, sigma_a^2 I)
+    accelerometer:  a_meas[k] = a_true(t_k) + b_k + w_k,  w_k ~ N(0, sigma_a^2 I)
+    bias:           b_0 = imu.bias,  b_k = b_{k-1} + n_k,  n_k ~ N(0, q dt_k I),
+                    q = imu.bias_rw_std^2   (q = 0: constant bias)
     position fix:   z_j       = p_true(t_j) + v_j,       v_j ~ N(0, sigma_p^2 I)
 """
 
@@ -18,10 +20,35 @@ import numpy as np
 from aerotrace.types import GroundTruth, ImuStream, PositionFixStream
 
 
+def simulate_bias(
+    t_ns: np.ndarray,
+    initial: tuple[float, float],
+    rw_std: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Accelerometer bias at each sample: a random walk starting at ``initial``.
+
+    Discrete-time exact for a Wiener process sampled at ``t_ns``: each step
+    adds ``N(0, rw_std^2 * dt)`` per axis. The bias is then held constant over
+    each IMU interval, like the measurement itself. ``rw_std = 0`` returns a
+    constant bias and draws nothing from ``rng``.
+
+    Returns:
+        (N, 2) bias in m/s^2.
+    """
+    n = t_ns.size
+    b = np.tile(np.asarray(initial, dtype=np.float64), (n, 1))
+    if rw_std > 0.0 and n > 1:
+        dt = np.diff(t_ns) / 1e9
+        steps = rng.normal(0.0, 1.0, size=(n - 1, 2)) * (rw_std * np.sqrt(dt))[:, None]
+        b[1:] += np.cumsum(steps, axis=0)
+    return b
+
+
 def simulate_accelerometer(
     truth: GroundTruth,
     noise_std: float,
-    bias: tuple[float, float],
+    bias: tuple[float, float] | np.ndarray,
     rng: np.random.Generator,
 ) -> ImuStream:
     """Generate world-frame accelerometer samples at every truth time step.
@@ -29,7 +56,8 @@ def simulate_accelerometer(
     Args:
         truth: ground truth on the IMU grid.
         noise_std: per-sample, per-axis white-noise standard deviation (m/s^2).
-        bias: constant additive bias [bx, by] (m/s^2).
+        bias: additive bias, either constant [bx, by] or an (N, 2) series
+            (e.g. from :func:`simulate_bias`) (m/s^2).
         rng: random generator dedicated to the accelerometer.
     """
     n = truth.t_ns.size
