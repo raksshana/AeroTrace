@@ -1,0 +1,39 @@
+# AeroTrace 2D — same as default.yaml, plus a 30 s position-fix outage.
+# Only the outage list differs, so results are directly comparable with the
+# nominal scenario (same seed => identical truth, IMU noise and fix noise).
+
+seed: 20261218
+
+timing:
+  duration_s: 120.0
+  imu_rate_hz: 100.0
+  fix_rate_hz: 1.0
+
+trajectory:
+  p0: [0.0, 0.0]
+  v0: [0.0, 0.0]
+  a0: [0.0, 0.0]
+  components:
+    - {axis: x, amplitude_m: 50.0, period_s: 60.0, phase_rad: 0.0}
+    - {axis: y, amplitude_m: 25.0, period_s: 30.0, phase_rad: 0.0}
+
+imu:
+  noise_std: 0.05
+  bias: [0.0, 0.0]
+
+position_fix:
+  noise_std: 2.0
+
+initial:
+  position_std: 2.0
+  velocity_std: 0.5
+
+outages_s:
+  - [40.0, 70.0]        # fixes at t = 40..69 s removed; t = 70 s fix is kept
+
+# Estimator assumptions (what the filter believes). Set equal to the simulator
+# values above => a "matched" filter, the idealized baseline case.
+filter:
+  accel_noise_std: 0.05     # m/s^2 per sample  -> process noise Q
+  position_noise_std: 2.0   # m per axis        -> measurement noise R
+  model_accel_std: 0.0      # m/s^2 extra unmodeled acceleration (see docs)

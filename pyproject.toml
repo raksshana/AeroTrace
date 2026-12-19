@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aerotrace"
+version = "0.1.0"
+description = "Resilient aerial navigation and sensor fusion testbed (2D Python prototype)."
+readme = "README.md"
+requires-python = ">=3.12"
+# Exact pins for reproducibility.
+dependencies = [
+    "numpy==2.5.5",
+    "matplotlib==3.11.2",
+    "PyYAML==6.0.5",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==9.2.0"]
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+addopts = "-ra"

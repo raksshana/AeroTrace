@@ -1,0 +1,285 @@
+# Estimation mathematics — 2D linear Kalman filter
+
+This note derives every equation used in `python/aerotrace/estimation/`, and
+explains the reasoning behind each implementation choice. Code references are
+given as `file:function`.
+
+---
+
+## 1. Frames, units, state
+
+- **Frame:** local, right-handed 2D world frame; **x = east, y = north**.
+- **Units:** SI — m, s, m/s, m/s². Timestamps are integer nanoseconds.
+- **No orientation or gravity in the 2D model.** The synthetic accelerometer
+  reports world-frame acceleration directly. Rotations, gravity
+  and bias states are left for a future 3D filter.
+
+```
+state        x = [px, py, vx, vy]^T     (m, m, m/s, m/s)
+input        u = [ax, ay]^T             measured acceleration (m/s²)
+measurement  z = [px, py]^T + noise     synthetic position fix (m)
+```
+
+The x and y axes never interact in this model, so every matrix is two copies
+of a 1D [position, velocity] block. It is often easiest to reason about one
+axis.
+
+---
+
+## 2. Motion model: where F and B come from
+
+Assume acceleration `a` is **constant** over a step of length `dt`
+(a *zero-order hold*). Integrating once and twice:
+
+```
+v(t+dt) = v + a dt
+p(t+dt) = p + v dt + ½ a dt²
+```
+
+This is exact for constant `a`. In matrix form, `x⁺ = F x + B u`:
+
+```
+F = [[1, 0, dt, 0 ],        B = [[½dt², 0    ],
+     [0, 1, 0,  dt],             [0,    ½dt² ],
+     [0, 0, 1,  0 ],             [dt,   0    ],
+     [0, 0, 0,  1 ]]             [0,    dt   ]]
+```
+
+- `F` says: new position = old position + velocity × dt; velocity carries over.
+- `B` says how one acceleration sample pushes position (½dt²) and velocity (dt).
+
+Code: `kalman_2d.py:transition_matrices`.
+
+### Which sample drives which interval? (causality)
+
+The sample taken at `t_k` drives the interval `[t_k, t_{k+1})`. The filter
+therefore uses only measurements that have already arrived; it never uses a
+future sample. The final IMU sample is consequently unused. A test corrupts
+one sample and checks that no earlier estimate changes
+(`test_estimator_is_causal`).
+
+### How big is the zero-order-hold error?
+
+The true acceleration varies within each 10 ms step, so holding it constant
+is an approximation. Measured on the default figure-eight with **zero** noise
+and exact initialization, dead reckoning drifts at most **≈ 6 cm over 120 s**
+(`test_dead_reckoning_noise_free_figure_eight_error_is_small`). That is
+negligible next to the metre-level effects of sensor noise, which is why
+`filter.model_accel_std` defaults to 0. If a trajectory had much higher jerk,
+or the IMU rate were much lower, this term would be the place to account
+for it.
+
+---
+
+## 3. Process noise: where Q comes from
+
+The accelerometer reports `u = a_true + w`, with `w ~ N(0, σ_a² I)` drawn
+independently each sample and held for that step. Define the estimation error
+`e = x̂ − x`. Subtracting the true dynamics from the estimated ones:
+
+```
+e⁺ = F e + B w
+```
+
+Taking the covariance of both sides, with `e` and `w` independent:
+
+```
+P⁺ = F P Fᵀ + B (σ_a² I) Bᵀ
+                └──── Q ────┘
+```
+
+Per axis:
+
+```
+Q_axis = σ_a² [[dt⁴/4, dt³/2],
+               [dt³/2, dt²  ]]
+```
+
+Key points to be able to defend:
+
+- **Q is derived from the sensor model, not hand-tuned.** Because sample
+  noise enters through `B`, `Q = σ_a² B Bᵀ` is *exactly* the covariance the
+  noise injects under the zero-order-hold model.
+- **The off-diagonal term `dt³/2` is essential.** One acceleration error
+  moves both position and velocity, so their errors are correlated. Dropping it was verified (by deliberately
+  injecting that bug during development) to fail the NEES consistency test.
+- **Units check:** σ_a² (m²/s⁴) × dt⁴ (s⁴) = m² for position ✓, and
+  × dt² = m²/s² for velocity ✓.
+- **Per-sample σ vs. noise density.** Datasheets give a noise density `n_a`
+  in (m/s²)/√Hz; the per-sample std at rate `f` is `σ_a = n_a √f`.
+
+Code: `kalman_2d.py:process_noise`.
+
+---
+
+## 4. Prediction step
+
+```
+x_pred = F x + B u
+P_pred = F P Fᵀ + Q
+```
+
+`F P Fᵀ` is the standard rule for propagating covariance through a linear
+map: if `y = F e`, then `Cov(y) = F Cov(e) Fᵀ`. Prediction always **adds**
+uncertainty (Q is positive semi-definite) and spreads it from velocity into
+position through the `dt` terms of F.
+
+Code: `kalman_2d.py:predict`.
+
+---
+
+## 5. Correction (measurement update)
+
+A position fix observes position directly:
+
+```
+z = H x + v,   H = [[1,0,0,0],[0,1,0,0]],   v ~ N(0, R),   R = σ_p² I
+```
+
+Update equations:
+
+```
+y = z − H x_pred                 innovation: how surprising the fix is
+S = H P_pred Hᵀ + R              innovation covariance: how big y should be
+K = P_pred Hᵀ S⁻¹                Kalman gain
+x = x_pred + K y
+P = (I − K H) P_pred (I − K H)ᵀ + K R Kᵀ      (Joseph form)
+```
+
+### Intuition for K
+
+In 1D with prediction variance `P` and measurement variance `R`:
+`K = P / (P + R)`.
+
+- `P ≪ R` (confident prediction, noisy fix) → K ≈ 0 → mostly ignore the fix.
+- `P ≫ R` (prediction drifted, e.g. after an outage) → K ≈ 1 → jump to the fix.
+- `P = R` → K = ½ → move halfway (`test_update_hand_computed_case`).
+
+`K` is the gain that minimizes the posterior error variance (trace of `P`)
+among all linear updates `x_pred + K y`. For Gaussian noise, it is also the
+exact Bayesian posterior.
+
+### Why a fix also corrects velocity
+
+Prediction builds up correlation between position and velocity errors
+(the off-diagonal blocks of `P`). The gain's velocity rows are proportional
+to that correlation, so a position fix also improves the velocity estimate,
+even though velocity is never measured directly
+(`test_update_corrects_velocity_through_correlation`).
+
+### Why the Joseph form?
+
+The textbook short form `P = (I − K H) P_pred` is algebraically equal *only
+when K is exactly optimal*. In floating point, small errors in `K` can make
+the short form slightly asymmetric or even indefinite, giving a negative
+variance. The Joseph form is a sum of two symmetric positive semi-definite
+terms, so it stays valid for *any* gain. We additionally symmetrize
+`½(P + Pᵀ)` to remove round-off. A test checks that the two forms agree in
+well-conditioned cases.
+
+### Why a linear solve instead of `inv(S)`?
+
+`K S = P_pred Hᵀ`. Transposing, and using the symmetry of `S` and `P_pred`,
+gives `S Kᵀ = H P_pred`, so `K = solve(S, H P_pred)ᵀ`. Solving the system
+directly is cheaper and more accurate than forming `S⁻¹` and multiplying.
+This matters more for larger measurement vectors later on.
+
+Code: `kalman_2d.py:update`.
+
+---
+
+## 6. Missing measurements (outages)
+
+If no fix exists at a timestamp, **the update is skipped entirely**. The
+covariance keeps the growth from prediction and is never reset or clamped.
+This is what makes the filter honest during outages: its reported
+uncertainty grows exactly as the model says it should, and the first fix
+after the outage gets a large gain because `P` is large.
+
+Outage fixes are **removed** from the estimator's input stream (not flagged
+or NaN'd), so they cannot be used by accident. Tests:
+`test_outage_skips_updates_and_uncertainty_grows_then_recovers`, and
+`test_kalman_with_no_fixes_equals_dead_reckoning` (a filter with no fixes
+must reproduce dead reckoning bit-for-bit).
+
+---
+
+## 7. Dead-reckoning baseline (B0)
+
+B0 runs the *same* prediction step with no updates, from the *same* initial
+estimate. The only difference between B0 and B1 is therefore the correction
+step, so any performance gap is attributable to it.
+
+Expected growth of dead-reckoning error, per axis, from theory (not a
+measured result):
+
+| Source | Position-error std after time T |
+| --- | --- |
+| initial position error σ_p0 | σ_p0 (constant) |
+| initial velocity error σ_v0 | σ_v0 · T |
+| white accelerometer noise σ_a at step dt | ≈ σ_a · √(dt · T³ / 3) |
+| constant accel bias b (not modeled in Q) | ½ · b · T² |
+
+With the default config (σ_v0 = 0.5 m/s, σ_a = 0.05 m/s², dt = 0.01 s) and
+T = 120 s, initial velocity error dominates: about 60 m from that term,
+versus about 4 m from noise. Measured values are in `experiments.md`.
+
+---
+
+## 8. Initialization
+
+The initial estimate is drawn once as `x̂₀ ~ N(x_true(0), P0)`, with
+`P0 = diag(σ_p0², σ_p0², σ_v0², σ_v0²)`. This is a **simulated independent
+initialization**: truth is used only to generate the noisy draw, just as it
+is used to generate noisy measurements. The estimator sees only `(x̂₀, P0)`.
+Because the draw is consistent with `P0`, the initial covariance is honest by
+construction. Both estimators receive the same `(x̂₀, P0)`.
+
+If a fix exists at `t₀`, it is applied immediately. This is valid because
+the fix's noise is independent of the initialization error.
+
+---
+
+## 9. Consistency check (NEES)
+
+A filter can produce plausible-looking trajectories while being wrong about
+its own uncertainty. The **normalized estimation error squared** tests this:
+
+```
+NEES_k = e_kᵀ P_k⁻¹ e_k,   e_k = x̂_k − x_true(t_k)
+```
+
+If the model is correct and the assumed noise matches the true noise, then
+`e_k ~ N(0, P_k)` and NEES is χ² with 4 degrees of freedom: **mean 4**,
+variance 8. Averaged over `R` independent Monte Carlo runs, its standard
+deviation is `√(8/R)`.
+
+- Mean NEES ≫ 4: the filter is **overconfident** (errors are larger than P
+  claims). This is dangerous.
+- Mean NEES ≪ 4: the filter is **underconfident** (P is too pessimistic).
+
+`test_matched_filter_is_statistically_consistent` runs 100 seeds and checks
+the mean NEES at five checkpoints (before, during and after an outage),
+for both B0 and B1, against a ±3.29σ (~99.9 %) band. In an exploratory run
+of 200 seeds, the mean NEES stayed between 3.94 and 4.08 at every checkpoint.
+This test is the most comprehensive single check: it fails if F, B, Q, R,
+the gain or the covariance bookkeeping are mutually inconsistent. During
+development, deliberately injecting bugs (σ instead of σ² in Q, dropping
+Q's off-diagonal term, omitting the `K R Kᵀ` Joseph term) each made the
+test suite fail.
+
+---
+
+## 10. Known limitations of the 2D model
+
+- **No bias state.** A constant accelerometer bias is not in Q's noise model,
+  so with a bias the filter becomes overconfident during outages (NEES will
+  exceed 4). This is expected, and is the motivation for bias states in the
+  planned 3D error-state filter.
+- **Fixes must land on IMU timestamps.** Off-grid fixes are rejected rather
+  than interpolated. Asynchronous handling is future work.
+- **Matched noise is idealized.** The default `filter` settings equal the
+  simulator's true noise. Real filters must be tuned, which is a planned
+  mismatch experiment.
+- **White Gaussian noise only.** No outliers, correlated noise, or
+  multipath-like errors yet (planned robustness scenarios).
