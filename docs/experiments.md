@@ -18,6 +18,8 @@ accelerometer bias, outliers, and longer outages are not yet evaluated.
 Estimators:
 - **B0, dead reckoning:** accelerometer only, from the shared initial estimate.
 - **B1, Kalman filter:** accelerometer prediction plus position-fix correction.
+- **Bias-estimating KF:** B1 plus a 2D accelerometer-bias state (used in the
+  bias experiments below).
 
 ## Metrics
 
@@ -176,3 +178,85 @@ endpoint error rises from 71 ± 38 m (no bias) to 363 ± 59 m (b = 0.05).
 **Implication:** a filter that does not model bias is not only less accurate
 under bias; it is wrong about its own accuracy. The remedy is to estimate the
 bias as part of the state, which is the next experiment.
+
+---
+
+## Bias-estimating filter vs. plain filter
+
+**Question:** if the filter estimates the bias itself (state [p, v, b],
+derivation in `estimation_math.md` §11), does it fix the overconfidence,
+and what does it cost?
+
+**Setup:** identical to the bias sweep above: same configs, same 200 seeds,
+same bias levels. The same command runs all three estimators. The
+bias-estimating filter starts with a bias guess of **0 ± 0.05 m/s²** per
+axis, and is never told the true bias. Filter settings: `bias_initial_std`
+= 0.05 m/s², `bias_rw_std` = 0 (constant bias, matching the simulator).
+
+Additional outputs: `bias_comparison.png` (both filters side by side),
+`bias_estimate.png` (how the bias estimate converges), and the updated
+`bias_summary.png`.
+
+### Results (measured, 200 seeds per level, mean ± std across seeds)
+
+| Bias (m/s²) | Filter | Error at outage end (m) | Reported 1σ at outage end (m) | RMSE with fixes (m) | Mean NEES during outage | 95 % containment during outage |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | plain | **2.08 ± 1.03** | 2.30 | **1.10 ± 0.18** | 4.02 | 0.962 |
+| 0 | bias-estimating | 7.85 ± 3.95 | 8.92 | 1.33 ± 0.19 | 3.91 | 0.959 |
+| 0.01 | plain | 12.18 ± 1.65 | 2.30 | 3.26 ± 0.27 | 120 | 0.066 |
+| 0.01 | bias-estimating | **7.85 ± 3.95** | 8.92 | **1.33 ± 0.19** | 3.91 | 0.959 |
+| 0.02 | plain | 24.22 ± 1.66 | 2.30 | 6.24 ± 0.28 | 469 | 0.001 |
+| 0.02 | bias-estimating | **7.86 ± 3.95** | 8.92 | **1.34 ± 0.19** | 3.92 | 0.958 |
+| 0.05 | plain | 60.48 ± 1.67 | 2.30 | 15.40 ± 0.29 | 2914 | 0.000 |
+| 0.05 | bias-estimating | **7.88 ± 3.97** | 8.92 | **1.35 ± 0.19** | 3.93 | 0.957 |
+
+Bias estimate just before the outage (t = 39.99 s), as the mean over seeds
+of the component along the true bias direction: −0.0002, 0.0097, 0.0196 and
+0.0493 m/s² for true values 0, 0.01, 0.02 and 0.05, with reported 1σ =
+0.0050 m/s². By t = 120 s the estimates are 0.0000, 0.0100, 0.0200 and
+0.0500, with 1σ = 0.00066.
+
+### Findings
+
+1. **It stays honest at every bias level.** Mean NEES during the outage is
+   3.91–3.93 (ideal 4), and the true position is inside its 95 % region
+   95.7–95.9 % of the time. The plain filter's NEES rises to 2914.
+
+2. **Its accuracy barely depends on the bias.** The error at the end of the
+   outage is 7.85–7.88 m whether the bias is 0 or 0.05 m/s². This is
+   expected for a linear filter: once the bias is learned, the estimation
+   error depends on how *well* it was learned (residual ≈ 0.006 m/s² at
+   the outage start), not on how *large* it is. The only trace of the true
+   value is the prior's slight pull toward 0, e.g. 0.0493 instead of 0.05.
+
+3. **It pays a price when there is no bias.** At b = 0 the plain filter is
+   about 3.8× more accurate at the end of the outage (2.08 m vs 7.85 m).
+   It is also slightly better with fixes (1.10 m vs 1.33 m). The
+   bias-estimating filter has to allow for a bias it has only partly
+   pinned down (1σ = 0.005 m/s² after 40 s of fixes), and that leftover
+   uncertainty grows as ½·σ_b·T² during the outage. Crucially, it *reports*
+   this honestly: its 1σ at the end of the outage is 8.92 m, against the
+   plain filter's 2.30 m. Between b = 0 and b = 0.01 m/s² the plain filter
+   stops being the more accurate one (the crossover was not measured more
+   finely). Above that, the bias-estimating filter is more accurate *and*
+   honest; below it, the plain filter is more accurate but only honest if
+   the bias really is zero.
+
+4. **The error decomposition still holds,** with the residual bias in place
+   of the full bias: predicted ‖e_p + e_v·T + ½·(b − b̂)·T²‖ = 7.76–7.80 m,
+   against 7.85–7.88 m measured.
+
+5. **It is slightly underconfident early on.** For t ≈ 5–15 s the mean NEES
+   dips to ≈ 2.7. The prior allows a bias of about 0.07 m/s² in magnitude
+   (0.05 per axis), larger than any bias tested here, so the filter is more
+   cautious than these particular scenarios need until it has learned the
+   bias. When the true bias is drawn from the prior itself, the 6-state
+   NEES averages 6 throughout (unit test). The dip is a prior-choice effect,
+   not a modeling error.
+
+**Limits.** The bias here is perfectly constant and the bias model is
+matched (`bias_rw_std` = 0). A real bias drifts, which needs
+`bias_rw_std > 0` and would add uncertainty growth even while fixes are
+available. That case, and mismatched noise settings, are not yet tested.
+The 30 s outage begins after 40 s of good fixes; a shorter learning period
+would leave a larger residual bias.

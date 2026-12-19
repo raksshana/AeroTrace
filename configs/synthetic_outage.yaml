@@ -37,3 +37,6 @@ filter:
   accel_noise_std: 0.05     # m/s^2 per sample  -> process noise Q
   position_noise_std: 2.0   # m per axis        -> measurement noise R
   model_accel_std: 0.0      # m/s^2 extra unmodeled acceleration (see docs)
+  # Bias-estimating filter only:
+  bias_initial_std: 0.05    # m/s^2 prior std of each bias component (initial guess 0)
+  bias_rw_std: 0.0          # m/s^2/sqrt(s) bias random walk; 0 = constant bias

@@ -36,7 +36,7 @@ GRID = "#e6e5e1"
 TRUTH = "#3a3936"
 FIX = "#8a8984"
 OUTAGE_BAND = "#ecebe7"
-COLORS = {"Kalman filter": "#2a78d6", "Dead reckoning": "#eb6834"}
+COLORS = {"Kalman filter": "#2a78d6", "Dead reckoning": "#eb6834", "Bias-estimating KF": "#1baf7a"}
 _FALLBACK = ["#2a78d6", "#eb6834", "#1baf7a"]
 
 _RC = {

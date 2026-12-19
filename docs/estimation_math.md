@@ -272,10 +272,10 @@ test suite fail.
 
 ## 10. Known limitations of the 2D model
 
-- **No bias state.** A constant accelerometer bias is not in Q's noise model,
-  so with a bias the filter becomes overconfident during outages (NEES will
-  exceed 4). This is expected, and is the motivation for bias states in the
-  planned 3D error-state filter.
+- **No bias state (plain filter).** A constant accelerometer bias is not in
+  Q's noise model, so with a bias the plain filter becomes overconfident
+  during outages (NEES far above 4, measured in `experiments.md`). §11
+  adds a bias-estimating variant that fixes this.
 - **Fixes must land on IMU timestamps.** Off-grid fixes are rejected rather
   than interpolated. Asynchronous handling is future work.
 - **Matched noise is idealized.** The default `filter` settings equal the
@@ -283,3 +283,101 @@ test suite fail.
   mismatch experiment.
 - **White Gaussian noise only.** No outliers, correlated noise, or
   multipath-like errors yet (planned robustness scenarios).
+
+---
+
+## 11. Bias-estimating filter: adding accelerometer bias to the state
+
+Code: `python/aerotrace/estimation/kalman_bias_2d.py`. The generic
+predict/update/replay code in `linear_kf.py` is shared with the plain filter;
+only the model matrices differ.
+
+### State and measurement model
+
+```
+x = [px, py, vx, vy, bx, by]^T            (m, m, m/s, m/s, m/s², m/s²)
+u = a_true + b + w,   w ~ N(0, σ_a² I)    measured acceleration
+```
+
+The true acceleration is therefore `a = u − b − w`, and the filter uses
+`u − b̂` as its best acceleration estimate. In other words, **it subtracts
+its current bias estimate from every accelerometer reading.**
+
+### Where F and B come from
+
+Holding `u` and `b` constant over a step `dt`:
+
+```
+p⁺ = p + v dt + ½ (u − b) dt²
+v⁺ = v + (u − b) dt
+b⁺ = b                         (plus random walk, below)
+```
+
+In 2×2 blocks:
+
+```
+F = [[I, dt·I, −½dt²·I],        B = [[½dt²·I],
+     [0,    I,   −dt·I],             [dt·I  ],
+     [0,    0,       I]]             [0     ]]
+```
+
+`F` is exactly the matrix exponential `e^{A dt}` of the continuous error
+dynamics `A = [[0, I, 0], [0, 0, −I], [0, 0, 0]]`, which a test checks.
+
+### Process noise
+
+There are two independent sources.
+
+1. **White accelerometer noise**, unchanged from §3: `σ_a² B Bᵀ`. It
+   touches only the position and velocity blocks.
+2. **Bias random walk** `ḃ = w_b`, with continuous intensity
+   `q = bias_rw_std²`. Integrating exactly through the dynamics,
+   `Q = ∫₀^dt e^{As} G q Gᵀ e^{Aᵀs} ds` with `G = [0; 0; I]`, gives per axis:
+
+   ```
+   q · [[ dt⁵/20,  dt⁴/8, −dt³/6],
+        [ dt⁴/8,   dt³/3, −dt²/2],
+        [−dt³/6,  −dt²/2,  dt   ]]
+   ```
+
+   The negative cross terms come from `v̇ = u − b`: a larger true bias makes
+   the true velocity and position smaller than the raw-accelerometer
+   prediction. A test checks this closed form against numerical integration.
+
+The simulator's bias is constant, so the matched setting is
+`bias_rw_std = 0`. Real biases wander with temperature and time, and a real
+filter needs `bias_rw_std > 0`. With 0, the bias uncertainty only ever
+shrinks, which would make the filter overconfident if the bias drifted.
+
+### Initialization
+
+The bias estimate starts at **0** with standard deviation `bias_initial_std`
+(default 0.05 m/s² per axis), because nothing is known about the bias at
+start-up. The prior std would come from a datasheet in practice. The true
+bias is never given to the filter.
+
+### Why position fixes can reveal the bias (observability)
+
+A constant bias makes the prediction drift in a consistent direction,
+following ½·b·t². Formally, the observability matrix `[H; HF; HF²]` has full
+rank 6, so repeated position fixes determine position, velocity *and* bias.
+A test checks the rank. Intuitively, one fix says *where* you are, two say
+how fast you are moving, and three say whether that motion is curving more
+than the accelerometer claims. That extra curvature is the bias.
+
+### What it costs
+
+Estimating more states means admitting more uncertainty. With no bias
+present, the bias-estimating filter is less accurate during an outage than
+the plain filter, because it must allow for a bias it has not yet pinned
+down. The measured size of this trade-off is in `experiments.md`.
+
+### Consistency check
+
+When the true bias is drawn from the filter's own prior, `N(0, 0.05² I)`,
+the model is exactly matched and the full **6-state NEES must average 6**.
+`test_full_state_consistency_with_random_bias` checks this over 100 seeds at
+checkpoints before, during and after an outage. For comparisons with the
+plain filter, NEES is computed on `[p, v]` only, using the marginal
+covariance `P[:4, :4]`, so both filters are scored on the same quantities
+(ideal value 4).

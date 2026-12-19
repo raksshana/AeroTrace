@@ -220,8 +220,10 @@ class EstimateHistory:
     Attributes:
         label: human-readable estimator name, e.g. "Kalman filter".
         t_ns: (N,) timestamps in integer nanoseconds.
-        x: (N, 4) state estimates [px, py, vx, vy] (m, m, m/s, m/s).
-        P: (N, 4, 4) state covariances.
+        x: (N, n) state estimates, n >= 4. The first four components are
+            always [px, py, vx, vy] (m, m, m/s, m/s); filters with extra
+            states (e.g. accelerometer bias) append them after these.
+        P: (N, n, n) state covariances.
         updated: (N,) bool, True where a position fix was applied.
         innovation: (N, 2) measurement residual z - H x_pred (m); NaN where
             no fix was applied.
@@ -238,8 +240,11 @@ class EstimateHistory:
 
     def __post_init__(self) -> None:
         n = self.t_ns.size
-        if self.x.shape != (n, 4) or self.P.shape != (n, 4, 4):
-            raise ValueError("x must be (N, 4) and P must be (N, 4, 4)")
+        if self.x.ndim != 2 or self.x.shape[0] != n or self.x.shape[1] < 4:
+            raise ValueError("x must be (N, n) with n >= 4")
+        d = self.x.shape[1]
+        if self.P.shape != (n, d, d):
+            raise ValueError(f"P must be (N, {d}, {d}) to match x")
         if self.updated.shape != (n,) or self.innovation.shape != (n, 2) or self.S.shape != (n, 2, 2):
             raise ValueError("updated/innovation/S have inconsistent shapes")
         _freeze(self.t_ns, self.x, self.P, self.updated, self.innovation, self.S)
@@ -254,4 +259,4 @@ class EstimateHistory:
 
     @property
     def velocity(self) -> FloatArray:
-        return self.x[:, 2:]
+        return self.x[:, 2:4]

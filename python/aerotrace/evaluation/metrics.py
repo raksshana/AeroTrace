@@ -14,6 +14,8 @@ by construction, so drift is never hidden by a best-fit transform):
 * outage drift             e(last step inside window) - e(window start)
 * position 1-sigma radius  sigma_k = sqrt( P_xx + P_yy )         (RMS radial std, m)
 * NEES (4-state)           (x_hat - x)^T P^-1 (x_hat - x)        (chi^2_4 if consistent)
+                           over [p, v] only, using the marginal covariance P[:4, :4],
+                           so filters with extra states are scored identically.
 * 95% containment          fraction of steps whose 2-D position NEES <= 5.991
                            (the chi^2_2 95% quantile); ~0.95 if consistent.
 
@@ -54,11 +56,15 @@ def position_sigma(est: EstimateHistory) -> FloatArray:
 
 
 def nees(truth: GroundTruth, est: EstimateHistory) -> FloatArray:
-    """Full-state (4-DOF) normalized estimation error squared at every step."""
+    """Position-velocity (4-DOF) NEES at every step.
+
+    Uses the marginal covariance ``P[:4, :4]``, so a filter with extra states
+    (e.g. bias) is scored on exactly the same quantities as one without.
+    """
     _check_aligned(truth, est)
-    e = est.x - np.c_[truth.position, truth.velocity]
+    e = est.x[:, :4] - np.c_[truth.position, truth.velocity]
     # Solve P y = e rather than inverting P.
-    y = np.linalg.solve(est.P, e[:, :, None])[:, :, 0]
+    y = np.linalg.solve(est.P[:, :4, :4], e[:, :, None])[:, :, 0]
     return np.einsum("ni,ni->n", e, y)
 
 

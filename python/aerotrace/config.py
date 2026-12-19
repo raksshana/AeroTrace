@@ -142,11 +142,19 @@ class FilterConfig:
             model error not caused by sensor noise (e.g. holding acceleration
             constant across a sample interval). Added in quadrature to
             ``accel_noise_std`` when forming Q. Default 0.
+        bias_initial_std: bias-estimating filter only. Prior std of each
+            accelerometer-bias component (m/s^2); the initial bias estimate
+            is 0 because the bias is unknown at start-up.
+        bias_rw_std: bias-estimating filter only. Bias random-walk intensity
+            (m/s^2/sqrt(s)): how fast the filter allows the bias to wander.
+            0 means "constant bias", which matches this simulator.
     """
 
     accel_noise_std: float
     position_noise_std: float
     model_accel_std: float = 0.0
+    bias_initial_std: float = 0.05
+    bias_rw_std: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -228,13 +236,20 @@ def filter_config_from_dict(d: dict[str, Any]) -> FilterConfig:
     """Build and validate a :class:`FilterConfig` from the root config dict."""
     if "filter" not in _take(d, _ROOT_KEYS, "<root>"):
         raise ConfigError("missing required section 'filter'")
-    f = _take(d["filter"], {"accel_noise_std", "position_noise_std", "model_accel_std"}, "filter")
+    f = _take(
+        d["filter"],
+        {"accel_noise_std", "position_noise_std", "model_accel_std", "bias_initial_std", "bias_rw_std"},
+        "filter",
+    )
     try:
         return FilterConfig(
             accel_noise_std=_nonneg(f["accel_noise_std"], "filter.accel_noise_std"),
             # Strictly positive: R = sigma^2 I must be invertible.
             position_noise_std=_positive(f["position_noise_std"], "filter.position_noise_std"),
             model_accel_std=_nonneg(f.get("model_accel_std", 0.0), "filter.model_accel_std"),
+            # Strictly positive: the augmented P0 must be positive definite.
+            bias_initial_std=_positive(f.get("bias_initial_std", 0.05), "filter.bias_initial_std"),
+            bias_rw_std=_nonneg(f.get("bias_rw_std", 0.0), "filter.bias_rw_std"),
         )
     except KeyError as exc:
         raise ConfigError(f"missing required key {exc} in 'filter'") from exc
