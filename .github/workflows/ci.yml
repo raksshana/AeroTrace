@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Configure C++ (CMake fetches pinned Eigen and GoogleTest)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build C++
+        run: cmake --build build --parallel
+
+      - name: C++ unit tests (GoogleTest)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Python tests, including C++ vs Python cross-check
+        run: python -m pytest -ra

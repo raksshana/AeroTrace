@@ -2,8 +2,9 @@
 
 Resilient aerial navigation and sensor-fusion testbed: a 2D motion simulator,
 an inertial dead-reckoning baseline, a linear Kalman filter, and a
-bias-estimating Kalman filter, implemented from first principles in NumPy and
-evaluated under simulated position-fix outages and accelerometer bias.
+bias-estimating Kalman filter, implemented from first principles in NumPy
+(with a verified C++ port) and evaluated under simulated position-fix outages
+and accelerometer bias.
 
 **Status:** 2D Python prototype. Results are from synthetic data only.
 See [`docs/experiments.md`](docs/experiments.md) for measured results and
@@ -15,6 +16,19 @@ their limits.
 python3.12 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 .venv/bin/pytest
+```
+
+## C++ implementation
+
+The same three estimators are implemented in C++17 with Eigen, and verified
+against the Python reference to within floating-point rounding (about 1e-13 m
+over 12,001 steps). Details are in [`docs/cpp_port.md`](docs/cpp_port.md).
+
+```bash
+cmake -S . -B build -G Ninja      # fetches pinned Eigen and GoogleTest
+cmake --build build
+ctest --test-dir build            # C++ unit tests
+.venv/bin/pytest                  # Python tests, incl. C++ vs Python agreement
 ```
 
 ## Run an experiment
@@ -41,11 +55,14 @@ Accelerometer-bias sweep, comparing the plain filter with the bias-estimating fi
 | `python/aerotrace/estimation/` | Dead reckoning, linear Kalman filter, and bias-estimating Kalman filter, NumPy from first principles |
 | `python/aerotrace/evaluation/` | RMSE, drift, uncertainty and NEES against ground truth |
 | `python/aerotrace/visualization/` | Matplotlib figures |
+| `include/aerotrace/`, `src/` | C++ estimators, I/O, and the `aerotrace_replay` program |
+| `tests/cpp/` | GoogleTest suite |
 | `configs/` | Scenario definitions (seed, rates, noise, outages) |
 | `tests/python/` | pytest suite |
 | `python/aerotrace/experiments/` | End-to-end runner (simulate, estimate, evaluate, plot) |
 | `docs/estimation_math.md` | Derivation of every filter equation and design choice |
 | `docs/experiments.md` | Scenarios, metric definitions, measured results |
+| `docs/cpp_port.md` | C++ design decisions and verification against Python |
 
 All data is currently synthetic. "Position fixes" are synthetic GNSS-like
 Cartesian observations, not real satellite measurements.
