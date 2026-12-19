@@ -9,6 +9,7 @@ into independent child streams, one per noise source, in a **fixed order**:
     1: position-fix noise
     2: initial-estimate error
     3: accelerometer-bias random walk
+    4: position-fix outliers
 
 ``SeedSequence.spawn`` produces statistically independent streams, so e.g.
 changing the accelerometer noise level does not change the position-fix noise
@@ -25,6 +26,7 @@ from aerotrace.config import ScenarioConfig
 from aerotrace.simulation.initialization import sample_initial_estimate
 from aerotrace.simulation.outages import apply_outages
 from aerotrace.simulation.sensors import (
+    inject_outliers,
     simulate_accelerometer,
     simulate_bias,
     simulate_position_fixes,
@@ -32,7 +34,7 @@ from aerotrace.simulation.sensors import (
 from aerotrace.simulation.trajectory import AnalyticTrajectory, make_time_grid
 from aerotrace.types import EstimatorInputs, Scenario
 
-_STREAM_ORDER = ("imu", "position_fix", "initial", "bias_walk")
+_STREAM_ORDER = ("imu", "position_fix", "initial", "bias_walk", "outliers")
 
 
 def make_rngs(seed: int) -> dict[str, np.random.Generator]:
@@ -60,6 +62,9 @@ def build_scenario(config: ScenarioConfig) -> Scenario:
     all_fixes = simulate_position_fixes(
         truth, timing.fix_decimation, config.position_fix.noise_std, rngs["position_fix"]
     )
+    all_fixes, is_outlier = inject_outliers(
+        all_fixes, config.position_fix.outlier_prob, config.position_fix.outlier_std, rngs["outliers"]
+    )
     fixes, available = apply_outages(all_fixes, config.outages_s)
     initial = sample_initial_estimate(
         truth, config.initial.position_std, config.initial.velocity_std, rngs["initial"]
@@ -72,4 +77,5 @@ def build_scenario(config: ScenarioConfig) -> Scenario:
         fix_available=available,
         outage_windows_s=config.outages_s,
         seed=config.seed,
+        fix_is_outlier=is_outlier,
     )

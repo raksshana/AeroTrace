@@ -383,3 +383,59 @@ checkpoints before, during and after an outage. For comparisons with the
 plain filter, NEES is computed on `[p, v]` only, using the marginal
 covariance `P[:4, :4]`, so both filters are scored on the same quantities
 (ideal value 4).
+
+---
+
+## 12. Innovation gating (outlier rejection)
+
+Code: `linear_kf.py` (`innovation_stats`, `chi2_2dof_quantile`, the
+`gate_threshold` option of `replay`) and `kalman_2d.py`
+(`run_gated_kalman_filter`).
+
+### The test statistic: NIS
+
+Before applying a fix, compute the innovation `y = z − H x_pred` and its
+covariance `S = H P_pred Hᵀ + R`, then the **normalized innovation squared**:
+
+```
+NIS = yᵀ S⁻¹ y
+```
+
+NIS is the squared length of the innovation, measured in units of its own
+expected spread. If the filter is honest and the fix is good,
+`y ~ N(0, S)`, so NIS is χ² with 2 degrees of freedom (mean 2). Unlike
+NEES, NIS needs **no ground truth**, so a real system can compute it in
+flight.
+
+### The gate
+
+Reject the fix if `NIS > γ`, where γ is the χ²₂ quantile at probability
+`innovation_gate_prob` (default 0.999). For 2 degrees of freedom the
+quantile has a closed form, because the χ²₂ CDF is `1 − e^{−x/2}`:
+
+```
+γ = −2 ln(1 − prob)        e.g. prob = 0.999 → γ = 13.82
+```
+
+So an honest filter wrongly rejects a fraction `1 − prob` (0.1 %) of good
+fixes. A rejected fix is treated **exactly like a missing fix**: no update,
+and the covariance keeps growing. A test checks that the gated filter's
+history equals the plain filter's history with that fix deleted.
+
+### Why the gate uses S, not a fixed distance
+
+`S` contains the predicted uncertainty `H P_pred Hᵀ`, not only the
+measurement noise `R`. After an outage, `P_pred` is large, so S is large and
+the gate widens automatically. A fix that disagrees with the drifted
+prediction by 11 m is rejected in steady state (NIS ≈ 25) but accepted
+right after a 30 s outage (NIS ≈ 9), when the prediction itself is that
+uncertain. A gate built on `R` alone could not do this; a test checks that
+such a bug is caught.
+
+### Known failure mode: lockout
+
+Hard gating has a weakness. If an outlier slips through, which happens
+when it is small enough to fall inside the gate or when P is large early
+on, the estimate is pulled off. Good fixes then disagree with the corrupted
+prediction, are rejected, and the filter may never re-converge. Measured
+frequency and mitigations are in `experiments.md`.

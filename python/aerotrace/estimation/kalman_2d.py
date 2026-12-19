@@ -38,6 +38,7 @@ from aerotrace.config import FilterConfig
 from aerotrace.estimation.linear_kf import (
     MEAS_DIM,
     UpdateResult,
+    chi2_2dof_quantile,
     predict_step,
     replay,
     update_step,
@@ -54,7 +55,7 @@ from aerotrace.types import (
 __all__ = [
     "H", "MEAS_DIM", "STATE_DIM", "ConstantVelocityModel", "UpdateResult",
     "measurement_noise", "predict", "process_noise", "run_filter",
-    "run_kalman_filter", "transition_matrices", "update",
+    "run_gated_kalman_filter", "run_kalman_filter", "transition_matrices", "update",
 ]
 
 STATE_DIM = 4
@@ -172,6 +173,7 @@ def run_filter(
     initial: InitialEstimate,
     params: FilterConfig,
     label: str,
+    gate_threshold: float | None = None,
 ) -> EstimateHistory:
     """Replay a sensor stream through the [p, v] filter (see ``linear_kf.replay``).
 
@@ -181,6 +183,7 @@ def run_filter(
     return replay(
         imu, fixes, initial.x0, initial.P0,
         ConstantVelocityModel(accel_std), measurement_noise(params.position_noise_std), label,
+        gate_threshold=gate_threshold,
     )
 
 
@@ -190,3 +193,23 @@ def run_kalman_filter(inputs: EstimatorInputs, params: FilterConfig) -> Estimate
     Accepts only :class:`EstimatorInputs` - it has no access to ground truth.
     """
     return run_filter(inputs.imu, inputs.fixes, inputs.initial, params, label="Kalman filter")
+
+
+def run_gated_kalman_filter(inputs: EstimatorInputs, params: FilterConfig) -> EstimateHistory:
+    """Robust classical baseline: the plain filter plus an innovation (NIS) gate.
+
+    A fix is rejected when ``NIS = y^T S^-1 y`` exceeds the chi^2_2 quantile at
+    ``params.innovation_gate_prob`` (default 0.999 -> threshold 13.8). For an
+    honest filter, a good fix is wrongly rejected with probability
+    ``1 - innovation_gate_prob``. Rejected fixes are treated as missing.
+
+    Because S includes the predicted uncertainty, the gate widens
+    automatically after an outage, when the prediction is less certain.
+
+    Accepts only :class:`EstimatorInputs` - it has no access to ground truth
+    or to which fixes are outliers.
+    """
+    return run_filter(
+        inputs.imu, inputs.fixes, inputs.initial, params, label="Gated KF",
+        gate_threshold=chi2_2dof_quantile(params.innovation_gate_prob),
+    )

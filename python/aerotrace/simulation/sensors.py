@@ -11,6 +11,7 @@ Measurement models (see ``aerotrace.config`` for the noise assumptions)::
     bias:           b_0 = imu.bias,  b_k = b_{k-1} + n_k,  n_k ~ N(0, q dt_k I),
                     q = imu.bias_rw_std^2   (q = 0: constant bias)
     position fix:   z_j       = p_true(t_j) + v_j,       v_j ~ N(0, sigma_p^2 I)
+    outlier fix:    z_j      += o_j  with probability p, o_j ~ N(0, sigma_o^2 I)
 """
 
 from __future__ import annotations
@@ -89,3 +90,31 @@ def simulate_position_fixes(
     m = idx.size
     noise = rng.normal(0.0, noise_std, size=(m, 2)) if noise_std > 0 else np.zeros((m, 2))
     return PositionFixStream(t_ns=truth.t_ns[idx].copy(), position=truth.position[idx] + noise)
+
+
+def inject_outliers(
+    fixes: PositionFixStream,
+    prob: float,
+    outlier_std: float,
+    rng: np.random.Generator,
+) -> tuple[PositionFixStream, np.ndarray]:
+    """Turn a random subset of fixes into outliers by adding a large Gaussian error.
+
+    Every fix draws one uniform number and one 2D Gaussian whether or not it
+    becomes an outlier, so the draws do not depend on ``prob``: raising
+    ``prob`` only adds outliers (the outlier set at a lower probability is a
+    subset of the set at a higher one, for the same seed). ``prob = 0`` draws
+    nothing and returns the fixes unchanged.
+
+    Returns:
+        (fixes_with_outliers, is_outlier) where ``is_outlier`` is an (M,) bool
+        mask. The mask is ground-truth bookkeeping for evaluation only.
+    """
+    m = len(fixes)
+    if prob <= 0.0 or m == 0:
+        return fixes, np.zeros(m, dtype=bool)
+    u = rng.uniform(size=m)
+    offsets = rng.normal(0.0, 1.0, size=(m, 2)) * outlier_std
+    is_outlier = u < prob
+    position = fixes.position + offsets * is_outlier[:, None]
+    return PositionFixStream(t_ns=fixes.t_ns.copy(), position=position), is_outlier

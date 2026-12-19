@@ -206,6 +206,8 @@ class Scenario:
             kept (i.e. not inside an outage window).
         outage_windows_s: outage intervals ``[start, end)`` in seconds.
         seed: master random seed used to generate this scenario.
+        fix_is_outlier: (M_all,) bool, True where ``all_fixes[i]`` was turned
+            into an outlier. Evaluation-only; never given to an estimator.
     """
 
     truth: GroundTruth
@@ -214,6 +216,7 @@ class Scenario:
     fix_available: NDArray[np.bool_]
     outage_windows_s: tuple[tuple[float, float], ...]
     seed: int
+    fix_is_outlier: NDArray[np.bool_] | None = None
 
 
 @dataclass(frozen=True)
@@ -234,6 +237,11 @@ class EstimateHistory:
         innovation: (N, 2) measurement residual z - H x_pred (m); NaN where
             no fix was applied.
         S: (N, 2, 2) innovation covariance (m^2); NaN where no fix was applied.
+        nis: (N,) normalized innovation squared y^T S^-1 y at every step where
+            a fix was *available* (applied or rejected); NaN elsewhere. Needs
+            no ground truth: ~chi^2_2 (mean 2) for an honest filter. Optional.
+        rejected: (N,) bool, True where an available fix was rejected by an
+            innovation gate (and therefore not applied). Optional.
     """
 
     label: str
@@ -243,6 +251,8 @@ class EstimateHistory:
     updated: NDArray[np.bool_]
     innovation: FloatArray
     S: FloatArray
+    nis: FloatArray | None = None
+    rejected: NDArray[np.bool_] | None = None
 
     def __post_init__(self) -> None:
         n = self.t_ns.size
@@ -254,6 +264,12 @@ class EstimateHistory:
         if self.updated.shape != (n,) or self.innovation.shape != (n, 2) or self.S.shape != (n, 2, 2):
             raise ValueError("updated/innovation/S have inconsistent shapes")
         _freeze(self.t_ns, self.x, self.P, self.updated, self.innovation, self.S)
+        for name in ("nis", "rejected"):
+            arr = getattr(self, name)
+            if arr is not None:
+                if arr.shape != (n,):
+                    raise ValueError(f"{name} must have shape ({n},)")
+                _freeze(arr)
 
     @property
     def t(self) -> FloatArray:

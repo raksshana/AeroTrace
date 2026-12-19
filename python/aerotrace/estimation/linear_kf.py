@@ -110,6 +110,28 @@ def update_step(
     return UpdateResult(x=x, P=P, innovation=innovation, S=S, K=K)
 
 
+def innovation_stats(
+    x_pred: FloatArray, P_pred: FloatArray, z: FloatArray, R: FloatArray, H: FloatArray
+) -> tuple[FloatArray, FloatArray, float]:
+    """Innovation ``y``, its covariance ``S`` and ``NIS = y^T S^-1 y`` (no update).
+
+    NIS is the innovation's squared Mahalanobis length. For an honest filter
+    and a good measurement it is chi-squared with 2 degrees of freedom (mean
+    2); a value far in the tail means the measurement disagrees with the
+    prediction much more than the filter's uncertainty allows.
+    """
+    y = z - H @ x_pred
+    S = symmetrize(H @ P_pred @ H.T + R)
+    return y, S, float(y @ np.linalg.solve(S, y))
+
+
+def chi2_2dof_quantile(prob: float) -> float:
+    """Quantile of chi-squared with 2 DOF: ``-2 ln(1 - prob)`` (closed form)."""
+    if not 0.0 < prob < 1.0:
+        raise ValueError("prob must be in (0, 1)")
+    return float(-2.0 * np.log1p(-prob))
+
+
 def fix_indices(imu: ImuStream, fixes: PositionFixStream) -> np.ndarray:
     """Map each fix to the IMU sample with the identical timestamp.
 
@@ -133,6 +155,7 @@ def replay(
     model: MotionModel,
     R: FloatArray,
     label: str,
+    gate_threshold: float | None = None,
 ) -> EstimateHistory:
     """Replay a sensor stream through predict/update and record the history.
 
@@ -148,6 +171,12 @@ def replay(
 
     ``dt`` is recomputed every step (irregular spacing is handled exactly) and
     the model matrices are cached per distinct ``dt``.
+
+    **Innovation gating** (``gate_threshold`` not None): before applying a fix,
+    compute ``NIS = y^T S^-1 y``. If ``NIS > gate_threshold`` the fix is
+    rejected - treated exactly like a missing fix (no update; the covariance
+    keeps growing) - and flagged in ``rejected``. With ``gate_threshold=None``
+    every available fix is applied, exactly as before.
     """
     n_steps = imu.t_ns.size
     n = model.state_dim
@@ -162,6 +191,10 @@ def replay(
     updated = np.zeros(n_steps, dtype=bool)
     innovations = np.full((n_steps, MEAS_DIM), np.nan)
     Ss = np.full((n_steps, MEAS_DIM, MEAS_DIM), np.nan)
+    nis = np.full(n_steps, np.nan)
+    rejected = np.zeros(n_steps, dtype=bool)
+    if gate_threshold is not None and not gate_threshold > 0.0:
+        raise ValueError("gate_threshold must be > 0 (or None to disable gating)")
 
     x = np.array(x0, dtype=np.float64)
     P = np.array(P0, dtype=np.float64)
@@ -177,16 +210,26 @@ def replay(
 
         j = fix_at[k]
         if j >= 0:
-            res = update_step(x, P, fixes.position[j], R, model.H)  # type: ignore[union-attr]
+            z = fixes.position[j]  # type: ignore[union-attr]
+            if gate_threshold is not None:
+                y, S, d2 = innovation_stats(x, P, z, R, model.H)
+                if d2 > gate_threshold:
+                    rejected[k] = True
+                    innovations[k], Ss[k], nis[k] = y, S, d2
+                    xs[k] = x
+                    Ps[k] = P
+                    continue
+            res = update_step(x, P, z, R, model.H)
             x, P = res.x, res.P
             updated[k] = True
             innovations[k] = res.innovation
             Ss[k] = res.S
+            nis[k] = float(res.innovation @ np.linalg.solve(res.S, res.innovation))
 
         xs[k] = x
         Ps[k] = P
 
     return EstimateHistory(
         label=label, t_ns=imu.t_ns.copy(), x=xs, P=Ps,
-        updated=updated, innovation=innovations, S=Ss,
+        updated=updated, innovation=innovations, S=Ss, nis=nis, rejected=rejected,
     )

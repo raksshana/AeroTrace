@@ -156,6 +156,7 @@ def _summary(values: list[float]) -> dict[str, float]:
         "mean": float(a.mean()),
         "std": float(a.std(ddof=1)) if a.size > 1 else 0.0,
         "median": float(np.median(a)),
+        "p05": float(np.percentile(a, 5)),
         "p95": float(np.percentile(a, 95)),
         "min": float(a.min()),
         "max": float(a.max()),

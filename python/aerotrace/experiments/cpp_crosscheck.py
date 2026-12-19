@@ -38,6 +38,10 @@ from aerotrace.experiments.run_2d import REPO_ROOT
 from aerotrace.simulation import build_scenario
 from aerotrace.types import EstimateHistory, EstimatorInputs
 
+#: FilterConfig fields understood by the C++ replay program.
+CPP_PARAMS = ("accel_noise_std", "position_noise_std", "model_accel_std",
+              "bias_initial_std", "bias_rw_std")
+
 #: C++ estimator name -> (Python function, label)
 ESTIMATORS = {
     "dead_reckoning": (run_dead_reckoning, "Dead reckoning"),
@@ -65,8 +69,10 @@ def export_inputs(inputs: EstimatorInputs, params: FilterConfig, directory: Path
     header = [f"x0_{i}" for i in range(4)] + [f"P0_{i}{j}" for i in range(4) for j in range(4)]
     values = [repr(float(v)) for v in np.r_[inputs.initial.x0, inputs.initial.P0.ravel()]]
     (directory / "initial.csv").write_text(",".join(header) + "\n" + ",".join(values) + "\n")
+    # Only the parameters the C++ estimators implement (innovation gating is
+    # Python-only for now). The C++ reader rejects unknown keys on purpose.
     (directory / "params.txt").write_text(
-        "".join(f"{k}={float(v)!r}\n" for k, v in dataclasses.asdict(params).items())
+        "".join(f"{k}={float(getattr(params, k))!r}\n" for k in CPP_PARAMS)
     )
 
 

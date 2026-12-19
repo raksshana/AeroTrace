@@ -1,8 +1,8 @@
 # AeroTrace
 
 Resilient aerial navigation and sensor-fusion testbed: a 2D motion simulator,
-an inertial dead-reckoning baseline, a linear Kalman filter, and a
-bias-estimating Kalman filter, implemented from first principles in NumPy
+an inertial dead-reckoning baseline, a linear Kalman filter, a
+bias-estimating Kalman filter, and an innovation-gated (outlier-rejecting) filter, implemented from first principles in NumPy
 (with a verified C++ port) and evaluated under simulated position-fix outages
 and accelerometer bias.
 
@@ -51,6 +51,12 @@ Drifting-bias sweep (plain filter, bias filter assuming a constant bias, and bia
 
 ```bash
 .venv/bin/python -m aerotrace.experiments.drift_sweep --config configs/synthetic_outage.yaml --trials 200
+```
+
+Position-fix outliers, comparing the plain filter with the innovation-gated filter:
+
+```bash
+.venv/bin/python -m aerotrace.experiments.outlier_sweep --config configs/synthetic_outage.yaml --outlier-std 20 --trials 200
 ```
 
 ## Layout

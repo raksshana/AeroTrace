@@ -360,3 +360,132 @@ was not tested here. The simulated bias jumps at each 10 ms step, while the
 filter models continuous drift; this difference is negligible at 100 Hz.
 The drift is a pure random walk, with no temperature-dependent or
 systematic component.
+
+---
+
+## Position-fix outliers and innovation gating
+
+**Question:** how much do occasional grossly wrong position fixes hurt the
+filter, and does classical innovation gating fix it?
+
+**Outlier model (an assumption, not measured GNSS behavior):** each fix
+independently, with probability p, gets an *extra* zero-mean Gaussian error
+with per-axis std σ_o. Two sizes are tested: σ_o = 20 m (10× the nominal
+2 m noise, easy to detect) and σ_o = 8 m (4×, harder). Real GNSS outliers,
+for example from multipath, are often biased, correlated, and arrive in
+bursts. This model captures none of that.
+
+**Setup:** `configs/synthetic_outage.yaml` (including the 30 s outage),
+p ∈ {0, 0.05, 0.1, 0.2}, the same 200 seeds at every level. Outlier draws
+have their own random stream and the outlier sets are nested, so a lower p
+uses a subset of the same outliers. Two filters are compared:
+
+- **Plain KF:** applies every fix.
+- **Gated KF:** rejects a fix when NIS > 13.82, the χ²₂ 99.9 % quantile
+  (derivation in `estimation_math.md` §12).
+
+Neither filter is told which fixes are outliers. The flags are used only to
+score detection afterwards.
+
+```bash
+.venv/bin/python -m aerotrace.experiments.outlier_sweep --config configs/synthetic_outage.yaml \
+    --prob 0 0.05 0.1 0.2 --outlier-std 20 --trials 200
+.venv/bin/python -m aerotrace.experiments.outlier_sweep --config configs/synthetic_outage.yaml \
+    --prob 0 0.05 0.1 0.2 --outlier-std 8 --trials 200
+```
+
+Outputs go to `results/outlier_sweep_std20/` and `results/outlier_sweep_std8/`.
+
+### Results (measured, 200 seeds per level)
+
+RMSE is summarized by its **median** and 95th percentile across seeds,
+because the gated filter's distribution is heavy-tailed (see lockout,
+below). NEES is the mean (honest = 4). Detection is the fraction of
+received outliers that were *not* applied; false rejection is the fraction
+of received good fixes that *were* rejected.
+
+**σ_o = 20 m**
+
+| p | Filter | RMSE median (m) | RMSE p95 (m) | Mean NEES | 95 % containment | Mean NIS, good fixes | Detection | False rejection |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | plain | 1.18 | 1.79 | 4.04 | 0.958 | 2.00 | — | 0 |
+| 0 | gated | 1.18 | 1.81 | 4.07 | 0.957 | 1.98 | — | 0.0013 |
+| 0.05 | plain | 2.46 | 4.66 | 15.8 | 0.641 | 3.07 | 0 | 0 |
+| 0.05 | gated | 1.23 | 1.89 | 4.23 | 0.946 | 1.99 | 0.905 | 0.0014 |
+| 0.1 | plain | 3.54 | 5.93 | 27.8 | 0.422 | 4.25 | 0 | 0 |
+| 0.1 | gated | 1.27 | 1.89 | 4.24 | 0.944 | 2.00 | 0.920 | 0.0018 |
+| 0.2 | plain | 4.92 | 8.36 | 51.3 | 0.236 | 6.48 | 0 | 0 |
+| 0.2 | gated | 1.39 | 2.06 | 4.69 | 0.934 | 2.02 | 0.920 | 0.0059 |
+
+**σ_o = 8 m**
+
+| p | Filter | RMSE median (m) | RMSE p95 (m) | Mean NEES | 95 % containment | Mean NIS, good fixes | Detection | False rejection |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.05 | plain | 1.50 | 2.35 | 5.92 | 0.851 | 2.17 | 0 | 0 |
+| 0.05 | gated | 1.25 | 1.87 | 4.31 | 0.942 | 2.00 | 0.630 | 0.0015 |
+| 0.1 | plain | 1.79 | 2.84 | 7.90 | 0.742 | 2.37 | 0 | 0 |
+| 0.1 | gated | 1.32 | 1.92 | 4.81 | 0.922 | 2.04 | 0.620 | 0.0062 |
+| 0.2 | plain | 2.25 | 3.56 | 11.6 | 0.602 | 2.72 | 0 | 0 |
+| 0.2 | gated | 1.49 | 2.32 | 5.50 | 0.889 | 2.12 | 0.618 | 0.0058 |
+
+(The p = 0 row is identical for both outlier sizes.)
+
+### Findings
+
+1. **Unhandled outliers make the plain filter both less accurate and
+   overconfident.** At σ_o = 20 m and p = 0.1 its median RMSE triples
+   (1.18 → 3.54 m) and its mean NEES rises to 27.8. It treats every
+   outlier as a trustworthy 2 m measurement.
+
+2. **Gating removes almost all of the damage in typical runs.** At
+   σ_o = 20 m the gated filter's median RMSE stays at 1.23–1.39 m for every
+   p, and its NEES stays at 4.2–4.7. Detection is 90.5–92 %. This matches
+   the expectation for this outlier model: an outlier is accepted only when
+   its random size happens to fall inside the gate (below roughly 8 m),
+   which for σ_o = 20 m happens about 8 % of the time. Those missed
+   outliers are also the least harmful ones.
+
+3. **Smaller outliers are harder to catch, but also less harmful.** At
+   σ_o = 8 m, detection drops to about 62 %, because many outliers fall
+   inside the gate. The gated filter still beats the plain filter in
+   median RMSE (e.g. 1.32 vs 1.79 m at p = 0.1) and stays much closer to
+   honest (NEES 4.3–5.5 vs 5.9–11.6). The accepted small outliers make it
+   mildly overconfident.
+
+4. **The false-rejection rate is close to the design value when there are
+   no outliers, and rises with them.** At p = 0 it is 0.13 % (design 0.1 %),
+   and the mean NIS of good fixes is 1.98 (honest 2): the gate is
+   calibrated. With frequent outliers it rises to about 0.6 %, mainly
+   because of the lockout runs below.
+
+5. **The gate widens correctly after the outage.** The first *good* fix
+   after the 30 s outage was applied in 99–100 % of runs. The exceptions
+   are the lockout runs.
+
+6. **Rare but severe failure: gate lockout.** In 1 of 200 runs at
+   σ_o = 20 m, p = 0.2, and 1 of 200 at σ_o = 8 m, p = 0.1 (the same run
+   also fails at p = 0.2), the gated filter diverged: RMSE 50.5 m and
+   91.6 m respectively, while the plain filter on the same runs scored
+   4.0 m and 2.3 m. Both runs follow the same sequence:
+   - an outlier was accepted very early (t ≈ 4–11 s), while the filter's
+     uncertainty was still large;
+   - it pulled the velocity estimate off;
+   - every later good fix looked inconsistent and was rejected (62 and 74
+     consecutive good fixes, to the end of the run).
+
+   This is the classic failure mode of hard gating. It is why the mean
+   RMSE (e.g. 1.82 ± 6.39 m at σ_o = 8 m, p = 0.1) looks much worse than
+   the median (1.32 m). The rate here is about 0.5 % of runs at the
+   higher outlier rates, but it rests on very few events, so treat it as
+   "rare but real", not as a precise rate.
+
+**Possible mitigations (not implemented here):** a lockout detector that
+inflates the covariance, or temporarily stops gating, after N consecutive
+rejections; no gating (or a looser gate) during initial convergence; or
+soft, bounded robust weighting (inflate R for surprising fixes instead of
+discarding them). Comparing these is natural follow-up work, and is the
+baseline the planned learned reliability model would have to beat.
+
+**Limits.** Independent Gaussian outliers only: no bias, no bursts, no
+correlation with motion or environment. A single fixed gate probability
+(0.999). The gate is Python-only; the C++ port does not include it yet.

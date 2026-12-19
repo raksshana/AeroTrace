@@ -19,6 +19,11 @@ Noise assumptions (documented here because they define the experiment):
   ``bias_rw_std * sqrt(T)``. 0 (the default) means a constant bias.
 * Position-fix noise is zero-mean, white, Gaussian, independent between axes
   and between fixes, with standard deviation ``position_fix.noise_std`` (m).
+* Optional outliers: each fix independently, with probability
+  ``position_fix.outlier_prob``, gets an *additional* zero-mean Gaussian error
+  with per-axis std ``position_fix.outlier_std`` (m). This is a simple,
+  labelled stand-in for gross GNSS errors (e.g. multipath); real outliers are
+  often biased and come in bursts, which this model does not capture.
 * The initial estimate error is Gaussian with independent per-component
   standard deviations ``initial.position_std`` and ``initial.velocity_std``.
 """
@@ -123,6 +128,8 @@ class ImuConfig:
 @dataclass(frozen=True)
 class PositionFixConfig:
     noise_std: float  # m, per axis
+    outlier_prob: float = 0.0  # probability that a fix is an outlier (0 = none)
+    outlier_std: float = 0.0  # m per axis, extra error of an outlier fix
 
 
 @dataclass(frozen=True)
@@ -147,6 +154,10 @@ class FilterConfig:
             model error not caused by sensor noise (e.g. holding acceleration
             constant across a sample interval). Added in quadrature to
             ``accel_noise_std`` when forming Q. Default 0.
+        innovation_gate_prob: gated filter only. A fix is rejected when its
+            NIS exceeds the chi^2_2 quantile at this probability, i.e. an
+            honest filter wrongly rejects a fraction (1 - prob) of good fixes.
+            Default 0.999 (threshold 13.8).
         bias_initial_std: bias-estimating filter only. Prior std of each
             accelerometer-bias component (m/s^2); the initial bias estimate
             is 0 because the bias is unknown at start-up.
@@ -160,6 +171,7 @@ class FilterConfig:
     model_accel_std: float = 0.0
     bias_initial_std: float = 0.05
     bias_rw_std: float = 0.0
+    innovation_gate_prob: float = 0.999
 
 
 @dataclass(frozen=True)
@@ -237,13 +249,21 @@ def _parse_outages(raw: Any, duration_s: float) -> tuple[tuple[float, float], ..
 _ROOT_KEYS = {"seed", "timing", "trajectory", "imu", "position_fix", "initial", "outages_s", "filter"}
 
 
+def _gate_prob(value: Any) -> float:
+    v = float(value)
+    if not 0.0 < v < 1.0:
+        raise ConfigError(f"'filter.innovation_gate_prob' must be in (0, 1), got {value}")
+    return v
+
+
 def filter_config_from_dict(d: dict[str, Any]) -> FilterConfig:
     """Build and validate a :class:`FilterConfig` from the root config dict."""
     if "filter" not in _take(d, _ROOT_KEYS, "<root>"):
         raise ConfigError("missing required section 'filter'")
     f = _take(
         d["filter"],
-        {"accel_noise_std", "position_noise_std", "model_accel_std", "bias_initial_std", "bias_rw_std"},
+        {"accel_noise_std", "position_noise_std", "model_accel_std", "bias_initial_std",
+         "bias_rw_std", "innovation_gate_prob"},
         "filter",
     )
     try:
@@ -255,6 +275,7 @@ def filter_config_from_dict(d: dict[str, Any]) -> FilterConfig:
             # Strictly positive: the augmented P0 must be positive definite.
             bias_initial_std=_positive(f.get("bias_initial_std", 0.05), "filter.bias_initial_std"),
             bias_rw_std=_nonneg(f.get("bias_rw_std", 0.0), "filter.bias_rw_std"),
+            innovation_gate_prob=_gate_prob(f.get("innovation_gate_prob", 0.999)),
         )
     except KeyError as exc:
         raise ConfigError(f"missing required key {exc} in 'filter'") from exc
@@ -273,7 +294,10 @@ def config_from_dict(d: dict[str, Any]) -> ScenarioConfig:
     timing = _parse_timing(d["timing"])
 
     imu_d = _take(d["imu"], {"noise_std", "bias", "bias_rw_std"}, "imu")
-    fix_d = _take(d["position_fix"], {"noise_std"}, "position_fix")
+    fix_d = _take(d["position_fix"], {"noise_std", "outlier_prob", "outlier_std"}, "position_fix")
+    outlier_prob = _nonneg(fix_d.get("outlier_prob", 0.0), "position_fix.outlier_prob")
+    if outlier_prob > 1.0:
+        raise ConfigError("'position_fix.outlier_prob' must be <= 1")
     init_d = _take(d["initial"], {"position_std", "velocity_std"}, "initial")
 
     return ScenarioConfig(
@@ -287,6 +311,8 @@ def config_from_dict(d: dict[str, Any]) -> ScenarioConfig:
         ),
         position_fix=PositionFixConfig(
             noise_std=_nonneg(fix_d["noise_std"], "position_fix.noise_std"),
+            outlier_prob=outlier_prob,
+            outlier_std=_nonneg(fix_d.get("outlier_std", 0.0), "position_fix.outlier_std"),
         ),
         initial=InitialConfig(
             # Strictly positive: P0 must be invertible / positive definite.
