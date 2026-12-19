@@ -107,3 +107,72 @@ This matches theory: 2 m per axis gives 2√2 ≈ 2.83 m.
   partly cancelled (24 m and 11 m combined to 15 m, not 35 m). Errors add as
   vectors, so they can cancel as well as stack. Always report Monte Carlo
   statistics.
+
+---
+
+## Unmodeled accelerometer bias
+
+**Question:** what happens when the accelerometer has a constant bias that
+the filter does not model?
+
+**Setup:** `configs/synthetic_outage.yaml`, plus a constant bias of magnitude
+b ∈ {0, 0.01, 0.02, 0.05} m/s², pointing 30° from east toward north. The same
+200 seeds are used at every level, so all levels see identical noise and only
+the bias differs. The filter configuration is **unchanged**: its state is
+still [p, v], and it is not told the bias (telling it would leak ground
+truth).
+
+```bash
+.venv/bin/python -m aerotrace.experiments.bias_sweep --config configs/synthetic_outage.yaml \
+    --bias 0 0.01 0.02 0.05 --trials 200
+```
+
+Outputs go to `results/bias_sweep/`: `sweep.json`, `ensemble.npz`,
+`bias_timeseries.png` and `bias_summary.png`.
+
+### Results (measured, 200 seeds per level, mean ± std across seeds)
+
+Measured on 2026-12-19. Runs are deterministic: the command above reproduces
+these numbers, and `sweep.json` records the git commit it was produced from.
+
+| Bias (m/s²) | RMSE with fixes (m) | Velocity error at outage start (m/s) | Error at outage end (m) | Reported 1σ at outage end (m) | Mean NEES during outage | 95 % containment during outage |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 1.10 ± 0.18 | 0.043 | 2.08 ± 1.03 | 2.30 | 4.0 | 0.962 |
+| 0.01 | 3.26 ± 0.27 | 0.208 | 12.18 ± 1.65 | 2.30 | 120 | 0.066 |
+| 0.02 | 6.24 ± 0.28 | 0.411 | 24.22 ± 1.66 | 2.30 | 469 | 0.001 |
+| 0.05 | 15.40 ± 0.29 | 1.025 | 60.48 ± 1.67 | 2.30 | 2914 | 0.000 |
+
+"RMSE with fixes" is over timestamps outside the outage. Dead-reckoning
+endpoint error rises from 71 ± 38 m (no bias) to 363 ± 59 m (b = 0.05).
+
+### Findings
+
+1. **The filter becomes severely overconfident.** Its reported 1σ at the end
+   of the outage is 2.30 m at *every* bias level. In a linear Kalman filter,
+   P depends only on the model and on *when* fixes arrive, not on their
+   values, so the filter cannot notice anything is wrong. The actual error
+   grows to 12–60 m. With b = 0.01 m/s² (about 1/1000 g), the true position
+   lies inside the filter's 95 % region only 6.6 % of the time.
+
+2. **The bias does damage even while fixes are available.** Mean NEES
+   already rises well above 4 before the outage begins, and RMSE with fixes
+   triples at b = 0.01. The filter trusts its accelerometer strongly (its
+   steady-state velocity gain is only ≈ 0.004 per fix), so the bias builds
+   up a hidden velocity error (0.21 m/s at b = 0.01) that position fixes
+   correct only slowly. After the outage, errors settle at a higher level
+   rather than returning to the bias-free one.
+
+3. **The outage error is fully explained by three terms.** The error at the
+   end of the outage is
+
+   e(T) ≈ e_p(start) + e_v(start)·T + ½·b·T²,   T = 30 s
+
+   computed per seed and then averaged. The prediction matches the
+   measurement to within 0.1 m at every level (e.g. 60.51 m predicted vs
+   60.48 m measured at b = 0.05). The hidden velocity error contributes
+   *more* than the ½·b·T² term itself (about 31 m vs 22 m at b = 0.05).
+   That is why ½·b·T² alone underestimates the error by roughly 2.7×.
+
+**Implication:** a filter that does not model bias is not only less accurate
+under bias; it is wrong about its own accuracy. The remedy is to estimate the
+bias as part of the state, which is the next experiment.

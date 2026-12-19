@@ -80,8 +80,15 @@ def _git_revision() -> dict[str, object]:
     try:
         rev = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, capture_output=True,
                              text=True, check=True).stdout.strip()
-        dirty = bool(subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=REPO_ROOT,
-                                    capture_output=True, text=True, check=True).stdout.strip())
+        # Dirty = any modified tracked file, or any untracked file in a code/config
+        # location (new code must count; unrelated untracked notes must not).
+        tracked = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
+                                 cwd=REPO_ROOT, capture_output=True, text=True, check=True).stdout
+        new_code = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all", "--",
+             "python", "configs", "tests", "pyproject.toml"],
+            cwd=REPO_ROOT, capture_output=True, text=True, check=True).stdout
+        dirty = bool(tracked.strip() or new_code.strip())
         return {"commit": rev, "uncommitted_changes": dirty}
     except (OSError, subprocess.CalledProcessError):
         return {"commit": None, "uncommitted_changes": None}

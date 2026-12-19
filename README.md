@@ -26,6 +26,12 @@ python3.12 -m venv .venv
 This writes metrics, estimator histories, and three figures (trajectory,
 error with uncertainty, and innovations) to `results/<config name>/`.
 
+Accelerometer-bias sweep (filter unchanged, so it does not model bias):
+
+```bash
+.venv/bin/python -m aerotrace.experiments.bias_sweep --config configs/synthetic_outage.yaml --trials 200
+```
+
 ## Layout
 
 | Path | Contents |
