@@ -23,22 +23,33 @@ _REC_STYLE = {3: (":", "v"), 5: ("-", "s"), 10: ("--", "^")}
 
 
 def _look(name: str) -> dict:
-    if name == "Plain KF":
+    """Colour/marker/line style by filter family; works for the 2D and 3D names."""
+    import re
+
+    if name in ("Plain KF", "ESKF"):
         return {"color": _BLUE, "marker": "o", "ls": "-"}
-    if name == "Gated KF":
+    if name in ("Gated KF", "Gated ESKF"):
         return {"color": _MAGENTA, "marker": "D", "ls": "-"}
-    if name == "Huber KF":
+    if "Huber" in name:
         return {"color": _GREEN, "marker": "P", "ls": "-"}
-    n = int(name.split("N=")[1].rstrip(")"))
-    ls, m = _REC_STYLE.get(n, ("-", "s"))
-    return {"color": _YELLOW, "marker": m, "ls": ls}
+    if "reset" in name:  # 3D comparison variant, de-emphasized
+        return {"color": TEXT_SECONDARY, "marker": "x", "ls": "-."}
+    m = re.search(r"N=(\d+)", name)
+    ls, mk = _REC_STYLE.get(int(m.group(1)) if m else 5, ("-", "s"))
+    return {"color": _YELLOW, "marker": mk, "ls": ls}
 
 
 def _short(name: str) -> str:
-    return name.replace("Gated KF + recovery ", "Recovery ")
+    import re
+
+    m = re.search(r"N=(\d+)(?:, (.+))?\)", name)
+    if "recovery" in name and m:
+        kind = {"suspend gate": " suspend", "reset pos/vel P": " reset pos/vel", "reset full P": " reset P"}
+        return f"Recovery N={m.group(1)}{kind.get(m.group(2) or '', '')}"
+    return name
 
 
-def plot_stress(cases: list[dict]) -> Figure:
+def plot_stress(cases: list[dict], title: str | None = None) -> Figure:
     """Per burst case: % runs locked out, and RMSE median / 95th percentile."""
     names = list(cases[0]["estimators"])
     y = np.arange(len(names))[::-1]
@@ -61,9 +72,9 @@ def plot_stress(cases: list[dict]) -> Figure:
                 a2.plot(p95, yi, marker="|", ms=12, mew=2, color=lk["color"], ls="none")
                 a2.text(p95 * 1.08, yi, f"{med:.1f} / {p95:.1f} m", va="center", fontsize=8,
                         color=TEXT_SECONDARY)
-            title = (f"Burst of {case['count']} fixes, {case['magnitude_m']:g} m offset, "
-                     f"from t = {case['start_s']:g} s")
-            a1.set_title(f"{title}: runs locked out", loc="left", fontsize=10)
+            case_title = (f"Burst of {case['count']} fixes, {case['magnitude_m']:g} m offset, "
+                          f"from t = {case['start_s']:g} s")
+            a1.set_title(f"{case_title}: runs locked out", loc="left", fontsize=10)
             a1.set_xlim(0, 110)
             a1.set_xlabel("Runs locked out (%)  (final error > 10 m)")
             a2.set_title("RMSE: median (marker) to 95th percentile (bar)", loc="left", fontsize=10)
@@ -72,17 +83,17 @@ def plot_stress(cases: list[dict]) -> Figure:
             hi = max(case["estimators"][n]["rmse_m"]["p95"] for n in names)
             a2.set_xlim(lo * 0.8, hi * 4)
             a2.set_xlabel("RMSE over the run (m, log)")
-        fig.suptitle(f"Lockout stress test, {cases[0]['trials']} seeds per case (synthetic)",
+        fig.suptitle(title or f"Lockout stress test, {cases[0]['trials']} seeds per case (synthetic)",
                      x=0.01, ha="left", fontsize=13, fontweight="bold")
         return fig
 
 
-def plot_normal(results: list[dict]) -> Figure:
+def plot_normal(results: list[dict], honest_nees: float = 4.0, title: str | None = None) -> Figure:
     """Normal conditions: did the fixes keep the gate's outlier protection?"""
     names = list(results[0]["levels"][0]["estimators"])
     cols = [("rmse_m", "median", "Typical accuracy: median RMSE (m)", False),
             ("rmse_m", "p95", "Bad runs: 95th-pct RMSE (m, log)", True),
-            ("mean_nees", "mean", "Honesty: mean NEES (log; honest = 4)", True),
+            ("mean_nees", "mean", f"Honesty: mean NEES (log; honest = {honest_nees:g})", True),
             ("mean_weight_outliers", None, "Trust given to outliers (0–1)", False)]
     with plt.rc_context(_RC):
         fig, axes = plt.subplots(len(results), 4, figsize=(17, 1.6 + 3.6 * len(results)),
@@ -100,7 +111,7 @@ def plot_normal(results: list[dict]) -> Figure:
                     a.plot(p[sel], vals[sel], color=lk["color"], marker=lk["marker"], ls=lk["ls"],
                            ms=6, lw=1.5, label=_short(name))
                 if key == "mean_nees":
-                    a.axhline(4, color=TEXT_SECONDARY, lw=0.8)
+                    a.axhline(honest_nees, color=TEXT_SECONDARY, lw=0.8)
                 if log:
                     a.set_yscale("log")
                 if key == "mean_weight_outliers":
@@ -108,7 +119,7 @@ def plot_normal(results: list[dict]) -> Figure:
                 a.set_title(f"{label}\noutlier std {std:g} m", loc="left", fontsize=10)
                 a.set_xlabel("Outlier probability per fix")
         axes[0, 0].legend(fontsize=8, loc="upper left")
-        fig.suptitle(f"Normal conditions (independent outliers, 30 s outage), {results[0]['trials']} "
+        fig.suptitle(title or f"Normal conditions (independent outliers, 30 s outage), {results[0]['trials']} "
                      "seeds per level (synthetic)", x=0.01, ha="left", fontsize=13, fontweight="bold")
         return fig
 

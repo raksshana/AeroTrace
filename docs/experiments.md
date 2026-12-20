@@ -766,3 +766,121 @@ from its initial errors.
 * No outliers or gating in 3D yet.
 * Python only.
 
+## 3D outlier gating and lockout recovery
+
+**Question.** Do the 2D robustness results carry over to the 3D ESKF? Does
+a χ²₃ gate protect against outliers, and which lockout recovery works?
+
+**Command.**
+
+```bash
+.venv/bin/python -m aerotrace.experiments.lockout_study3d --trials 100
+```
+
+**Setup.** Same design as the 2D lockout study (math in
+`estimation_math.md` §17). The same 100 seeds are used for every filter.
+
+* **Stress test:** `sim3d_default.yaml` (120 s). Each seed gets one
+  horizontal offset applied to consecutive fixes:
+  * 5 fixes × 12 m, starting at t = 5 s;
+  * 10 fixes × 8 m, starting at t = 5 s;
+  * 5 fixes × 8 m, starting at t = 20 s;
+  * 10 fixes × 8 m, starting at t = 20 s.
+* **Normal conditions:** `sim3d_bias_outage.yaml` (IMU biases plus a 30 s
+  outage), with independent outliers at p = 0 to 0.2 and σ_o = 20 m or 8 m.
+* **Filters:**
+  * plain ESKF;
+  * gated ESKF (gate at 0.999, threshold 16.27);
+  * suspend-mode recovery with N = 3, 5 and 10;
+  * in the stress test only, the 2D-style full covariance reset (N = 5).
+* **Definitions:** *locked out* = final error > 10 m.
+
+### Results (measured, 100 seeds)
+
+Stress test, percentage of runs locked out:
+
+| Burst | Plain ESKF | Gated | Suspend N=3 | Suspend N=5 | Suspend N=10 | Reset P, N=5 |
+|---|---|---|---|---|---|---|
+| 5 × 12 m @ 5 s | 0 | **43** | 0 | 0 | 9 | **59** |
+| 10 × 8 m @ 5 s | 0 | 11 | 0 | 0 | 0 | 12 |
+| 5 × 8 m @ 20 s | 0 | 4 | 0 | 0 | 0 | **45** |
+| 10 × 8 m @ 20 s | 0 | 4 | 0 | 0 | 0 | 11 |
+
+In the worst case (5 × 12 m), median / 95th-percentile RMSE was:
+
+| Filter | Median / p95 RMSE |
+|---|---|
+| Plain | 4.2 / 4.9 m |
+| Gated | 10.6 / 9225 m |
+| Suspend N = 5 | 6.5 / 9.8 m |
+| Reset P | 400 / 1585 m |
+
+Normal conditions, σ_o = 20 m (median RMSE / 95th-pct RMSE / max RMSE in m;
+mean NEES, honest 15; fraction of outliers applied; good fixes rejected):
+
+| Filter | p = 0.05 | p = 0.2 |
+|---|---|---|
+| Plain ESKF | 21.8 / 51 / 79; NEES 104 | 43.8 / 120 / 200; NEES 880 |
+| Gated | 12.0 / 24 / 61; NEES 25; 5.2 %; 1.9 % | 16.2 / 72 / **376**; NEES 70; 4.8 %; **8.4 %** |
+| Suspend N=3 | 11.8 / 23 / 27; NEES 20 | 15.8 / 44 / 125; NEES 79; 10.6 %; 1.4 % |
+| Suspend N=5 | 11.8 / 23 / 27; NEES 21; 5.4 %; 0.4 % | 15.6 / **32** / **117**; NEES 60; 5.9 %; 2.0 % |
+| Suspend N=10 | 12.0 / 23 / 27; NEES 23 | 15.8 / 32 / 106; NEES 45; 6.3 %; 3.5 % |
+
+Normal conditions, σ_o = 8 m, p = 0.1:
+
+| Filter | Max RMSE | Mean NEES |
+|---|---|---|
+| Gated | **5710 m** (real lockouts under ordinary outliers) | 7891 |
+| Suspend N = 5 | 81 m | 24 |
+
+With no outliers (p = 0), every filter scores median RMSE 11.5 m (the
+outage dominates), NEES about 17, and wrongly rejects 0.09 % of good fixes
+(design 0.1 %). Full tables: `results/lockout_study3d/*.json`.
+
+### Findings
+
+1. **Gating is essential in 3D.** Without it, 20 m outliers at 10–20 %
+   make the ESKF 2.5–4× less accurate, and wildly overconfident (NEES
+   350–880). The gate applies only about 5 % of 20 m outliers.
+
+2. **Lockout is worse in 3D than in 2D.** The plain gate locked out in
+   4–43 % of stress runs and even in *normal* conditions (8 m outliers at
+   10 %: worst run 5.7 km). Accepted outliers corrupt attitude and biases,
+   and the gravity leak then drives the estimate away faster than the gate
+   widens.
+
+3. **The 2D recovery (reset P) is harmful in 3D.** It is worse than doing
+   nothing in every stress case (e.g. 59 % vs 43 % locked), for the two
+   reasons in `estimation_math.md` §17.
+
+4. **Suspend-the-gate recovery with N = 5 is the best balance measured**,
+   the same N as in 2D:
+   * 0 % lockout in every stress case;
+   * the same typical accuracy as the gate;
+   * much better bad runs: 95th-percentile RMSE 32 vs 72 m, and worst run
+     117 vs 376 m;
+   * far fewer wrongly rejected good fixes (2.0 % vs 8.4 % at p = 0.2).
+
+   N = 3 is trigger-happy at high outlier rates: 2.8 suspensions per run,
+   10.6 % of outliers applied, NEES 79. N = 10 reacts too late: 9 % lockout
+   on the hardest burst.
+
+5. **Honesty is not fully restored in 3D, unlike 2D.** With frequent
+   outliers, even the best filter's NEES rises well above 15 (21 at
+   p = 0.05 and 60 at p = 0.2, σ_o = 20 m). The few outliers that pass the
+   gate (about 5 %) do lasting damage to the attitude and bias states,
+   which the filter does not account for. A gate alone cannot fix this.
+   Candidate remedies, not implemented: inflating the covariance after
+   suspicious fixes, soft (Huber-type) weighting in 3D, or a tighter gate
+   on the bias and attitude states.
+
+**Limits.**
+
+* Synthetic data.
+* Independent Gaussian outliers in normal conditions; horizontal-only
+  bursts in the stress test.
+* One gate probability.
+* N chosen from three values on this simulator.
+* *Locked out* and *recovered* are threshold choices.
+* Python only.
+

@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from aerotrace.geometry import integrate_body_rate, rotate
+from aerotrace.geometry.fast import integrate_rate, rotmat
 from aerotrace.types import FloatArray
 from aerotrace.types3d import GRAVITY_W, EstimatorInputs3D, NavHistory3D
 
@@ -46,8 +46,10 @@ def strapdown_step(
         f1, w1: the same at t_{k+1}.
         dt: step (s), > 0.
     """
-    q1 = integrate_body_rate(q, 0.5 * (w0 + w1), dt)
-    a = 0.5 * (rotate(q, f0) + rotate(q1, f1)) + GRAVITY_W
+    if not dt > 0.0:
+        raise ValueError("dt must be > 0")
+    q1 = integrate_rate(q, 0.5 * (w0 + w1), dt)
+    a = 0.5 * (rotmat(q) @ f0 + rotmat(q1) @ f1) + GRAVITY_W
     return p + v * dt + 0.5 * a * dt * dt, v + a * dt, q1
 
 

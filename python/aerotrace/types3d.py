@@ -193,6 +193,7 @@ class Scenario3D:
     fix_available: NDArray[np.bool_]
     outage_windows_s: tuple[tuple[float, float], ...]
     seed: int
+    fix_is_outlier: NDArray[np.bool_] | None = None  # (M_all,), evaluation only
 
 
 @dataclass(frozen=True)
@@ -232,6 +233,11 @@ class EskfHistory3D(NavHistory3D):
         innovation: (N, 3) ``z - p`` before the update (NaN without a fix).
         S: (N, 3, 3) innovation covariance (NaN without a fix).
         nis: (N,) ``y^T S^-1 y``; chi^2 with 3 DOF (mean 3) when honest.
+            Recorded for rejected fixes too.
+        rejected: (N,) True where an available fix failed the gate and was
+            not applied.
+        recovered: (N,) True where lockout recovery fired (uncertainty
+            reset, fix applied despite failing the gate).
     """
 
     accel_bias: FloatArray = None  # type: ignore[assignment]
@@ -241,6 +247,8 @@ class EskfHistory3D(NavHistory3D):
     innovation: FloatArray = None  # type: ignore[assignment]
     S: FloatArray = None  # type: ignore[assignment]
     nis: FloatArray = None  # type: ignore[assignment]
+    rejected: NDArray[np.bool_] = None  # type: ignore[assignment]
+    recovered: NDArray[np.bool_] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -250,3 +258,9 @@ class EskfHistory3D(NavHistory3D):
         if self.P.shape != (n, 15, 15) or self.updated.shape != (n,) or self.nis.shape != (n,):
             raise ValueError("P / updated / nis have inconsistent shapes")
         _freeze(self.accel_bias, self.gyro_bias, self.P, self.updated, self.innovation, self.S, self.nis)
+        for name in ("rejected", "recovered"):
+            arr = getattr(self, name)
+            if arr is not None:
+                if arr.shape != (n,):
+                    raise ValueError(f"{name} must have shape ({n},)")
+                _freeze(arr)

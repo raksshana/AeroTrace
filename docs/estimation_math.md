@@ -827,3 +827,59 @@ onto `u = Rᵀ e_z`:
 * Earth rotation and gravity variation.
 * Online time-offset or extrinsic calibration.
 * A C++ port.
+
+## 17. 3D gating and lockout recovery
+
+Code: `gate`, `recovery_after` and `recovery_mode` options of
+`eskf3d.run_eskf`; `linear_kf.chi2_3dof_quantile`; tests:
+`tests/python/test_eskf3d_robust.py`.
+
+### The gate in 3D
+
+A position fix gives a 3D innovation, so `NIS = yᵀ S⁻¹ y` is χ² with 3
+degrees of freedom when the filter is honest (mean 3). The χ²₃ CDF has a
+closed form:
+
+```
+F(x) = erf(√(x/2)) − √(2x/π) e^(−x/2)
+```
+
+The gate threshold is its quantile at `innovation_gate_prob`, solved by
+bisection: 0.999 → 16.27, and 0.95 → 7.815, the standard table value. As in
+2D, a rejected fix is treated exactly like a missing fix.
+
+### Why the 2D recovery (reset P) fails in 3D
+
+The 2D remedy reset the covariance to its start-up value after N
+consecutive rejections. In 3D this was measured to make lockout *worse*
+(`experiments.md`). Inspecting a failing run showed two reasons:
+
+1. **The reset shrinks the gate.** While fixes are being rejected, P grows
+   on its own, which is the gate widening naturally. In the traced run, the
+   position σ had grown from 1.4 m to 3.8 m. Resetting to the start-up
+   value (1.4 m) made the gate *stricter* exactly when it needed to be
+   wide.
+2. **The reset erases correlations.** P0 is diagonal, so after the reset a
+   position fix corrects position but not velocity, attitude or bias.
+   Meanwhile the burst had corrupted the tilt by about 3°, so gravity
+   leaked into the velocity, and the velocity error kept growing
+   (3 → 7 m/s) between resets.
+
+In 2D there is no attitude, and P0 happened to be large relative to the
+velocity errors, so neither problem showed up.
+
+### Suspend-the-gate recovery (adopted)
+
+After N consecutive gate failures, assume the gate, not the fixes, is what
+has failed. **Stop gating**, and apply fixes exactly like the plain filter
+until one passes the gate on its own; then resume gating. P is not
+modified.
+
+Reasoning: the plain filter never locked out in any test, because good
+fixes keep pulling it back, and its covariance correlations let position
+corrections also fix velocity, attitude and biases. Suspension borrows that
+behaviour only while it is needed. The cost: outliers that arrive during a
+suspension are applied, as in the plain filter.
+
+A test replays the stated decision rule on the recorded NIS values and
+checks that every accept, reject and suspend decision matches.

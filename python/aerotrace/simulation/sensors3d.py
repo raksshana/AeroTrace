@@ -8,6 +8,7 @@ Measurement models (noise assumptions documented in ``config3d.py``)::
                     reaction to gravity, so a level IMU at rest reads +9.81 on z)
     biases:         b_0 = initial,  b_k = b_{k-1} + N(0, q dt I)   (q = rw_std^2)
     position fix:   z_j = p_W(t_j) + v_j,  v_j ~ N(0, diag(sh^2, sh^2, sv^2))
+    outlier fix:    z_j += o_j with probability p,  o_j ~ N(0, sigma_o^2 I)  (as in 2D)
 
 Each source draws from its own generator, so e.g. changing the gyro noise
 level cannot change the accelerometer noise draws.
@@ -63,3 +64,20 @@ def simulate_position_fixes3(truth: GroundTruth3D, decimation: int, horizontal_s
     std = np.array([horizontal_std, horizontal_std, vertical_std])
     noise = rng.normal(0.0, 1.0, size=(idx.size, 3)) * std
     return PositionFixStream3D(t_ns=truth.t_ns[idx].copy(), position=truth.position[idx] + noise)
+
+
+def inject_outliers3(fixes: PositionFixStream3D, prob: float, outlier_std: float,
+                     rng: np.random.Generator) -> tuple[PositionFixStream3D, np.ndarray]:
+    """Independent outliers, exactly as the 2D ``inject_outliers`` but in 3D.
+
+    Every fix draws one uniform and one 3D Gaussian regardless of ``prob``,
+    so outlier sets are nested across probabilities for the same seed.
+    ``prob = 0`` draws nothing. Returns (fixes, is_outlier mask).
+    """
+    m = len(fixes)
+    if prob <= 0.0 or m == 0:
+        return fixes, np.zeros(m, dtype=bool)
+    u = rng.uniform(size=m)
+    offsets = rng.normal(0.0, 1.0, size=(m, 3)) * outlier_std
+    is_out = u < prob
+    return PositionFixStream3D(fixes.t_ns.copy(), fixes.position + offsets * is_out[:, None]), is_out

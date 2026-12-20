@@ -132,6 +132,34 @@ def chi2_2dof_quantile(prob: float) -> float:
     return float(-2.0 * np.log1p(-prob))
 
 
+def chi2_3dof_cdf(x: float) -> float:
+    """CDF of chi-squared with 3 DOF: ``erf(sqrt(x/2)) - sqrt(2x/pi) exp(-x/2)``."""
+    import math
+
+    if x <= 0.0:
+        return 0.0
+    return math.erf(math.sqrt(x / 2.0)) - math.sqrt(2.0 * x / math.pi) * math.exp(-x / 2.0)
+
+
+def chi2_3dof_quantile(prob: float) -> float:
+    """Quantile of chi-squared with 3 DOF (3D innovations), by bisection on the
+    closed-form CDF to full double precision. e.g. 0.999 -> 16.266."""
+    if not 0.0 < prob < 1.0:
+        raise ValueError("prob must be in (0, 1)")
+    lo, hi = 0.0, 1.0
+    while chi2_3dof_cdf(hi) < prob:
+        hi *= 2.0
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        if chi2_3dof_cdf(mid) < prob:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo <= 1e-15 * hi:
+            break
+    return 0.5 * (lo + hi)
+
+
 def fix_indices(imu: ImuStream, fixes: PositionFixStream) -> np.ndarray:
     """Map each fix to the IMU sample with the identical timestamp.
 

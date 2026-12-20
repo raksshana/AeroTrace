@@ -39,8 +39,9 @@ from __future__ import annotations
 import numpy as np
 
 from aerotrace.config3d import FilterConfig3D
+from aerotrace.estimation.linear_kf import chi2_3dof_quantile
 from aerotrace.estimation.strapdown import strapdown_step
-from aerotrace.geometry import quat_exp, quat_multiply, quat_normalize, quat_to_rotmat, skew
+from aerotrace.geometry.fast import qexp, qmul, qnormalize, rotmat, skew3
 from aerotrace.types import FloatArray
 from aerotrace.types3d import EskfHistory3D, EstimatorInputs3D
 
@@ -73,10 +74,10 @@ def error_transition(q0: FloatArray, q1: FloatArray, f0: FloatArray, f1: FloatAr
         w_mid: bias-corrected mean angular rate over the step.
         dt: step length (s).
     """
-    R0, R1 = quat_to_rotmat(q0), quat_to_rotmat(q1)
-    Phi = quat_to_rotmat(quat_exp(w_mid * dt)).T  # d(dtheta1)/d(dtheta0)
-    Jr_dt = (_I3 - 0.5 * skew(w_mid * dt)) * dt  # -d(dtheta1)/d(db_g)
-    A0, A1 = R0 @ skew(f0), R1 @ skew(f1)
+    R0, R1 = rotmat(q0), rotmat(q1)
+    Phi = rotmat(qexp(w_mid * dt)).T  # d(dtheta1)/d(dtheta0)
+    Jr_dt = (_I3 - 0.5 * skew3(w_mid * dt)) * dt  # -d(dtheta1)/d(db_g)
+    A0, A1 = R0 @ skew3(f0), R1 @ skew3(f1)
     F = np.eye(N_ERR)
     F[TH, TH] = Phi
     F[TH, BG] = -Jr_dt
@@ -112,20 +113,24 @@ def process_noise(cfg: FilterConfig3D, dt: float) -> FloatArray:
 
 
 def eskf_predict(x: NominalState, P: FloatArray, f0: FloatArray, w0: FloatArray, f1: FloatArray,
-                 w1: FloatArray, dt: float, cfg: FilterConfig3D) -> tuple[NominalState, FloatArray]:
-    """Propagate nominal state (nonlinear) and error covariance (linear) by dt."""
+                 w1: FloatArray, dt: float, cfg: FilterConfig3D,
+                 Q: FloatArray | None = None) -> tuple[NominalState, FloatArray]:
+    """Propagate nominal state (nonlinear) and error covariance (linear) by dt.
+
+    ``Q`` may be passed in pre-computed (it depends only on cfg and dt).
+    """
     p, v, q, ba, bg = x
     f0c, f1c, w0c, w1c = f0 - ba, f1 - ba, w0 - bg, w1 - bg
     p1, v1, q1 = strapdown_step(p, v, q, f0c, w0c, f1c, w1c, dt)
     F = error_transition(q, q1, f0c, f1c, 0.5 * (w0c + w1c), dt)
-    P1 = F @ P @ F.T + process_noise(cfg, dt)
+    P1 = F @ P @ F.T + (process_noise(cfg, dt) if Q is None else Q)
     return (p1, v1, q1, ba, bg), 0.5 * (P1 + P1.T)
 
 
 def inject(x: NominalState, dx: FloatArray) -> NominalState:
     """Fold an error estimate into the nominal state (q ← q ⊗ Exp(dtheta))."""
     p, v, q, ba, bg = x
-    return (p + dx[P_], v + dx[V_], quat_normalize(quat_multiply(q, quat_exp(dx[TH]))),
+    return (p + dx[P_], v + dx[V_], qnormalize(qmul(q, qexp(dx[TH]))),
             ba + dx[BA], bg + dx[BG])
 
 
@@ -138,7 +143,7 @@ def reset_jacobian(dtheta: FloatArray) -> FloatArray:
     keeps P consistent after large ones.
     """
     G = np.eye(N_ERR)
-    G[TH, TH] = _I3 - skew(0.5 * dtheta)
+    G[TH, TH] = _I3 - skew3(0.5 * dtheta)
     return G
 
 
@@ -177,14 +182,49 @@ def measurement_noise3(cfg: FilterConfig3D) -> FloatArray:
     return np.diag([cfg.horizontal_std**2, cfg.horizontal_std**2, cfg.vertical_std**2])
 
 
-def run_eskf(inputs: EstimatorInputs3D, cfg: FilterConfig3D, label: str = "ESKF") -> EskfHistory3D:
+def innovation3(x: NominalState, P: FloatArray, z: FloatArray, R: FloatArray) -> tuple[FloatArray, FloatArray, float]:
+    """Innovation, its covariance and NIS for a position fix, without updating."""
+    y = z - x[0]
+    S = P[P_, P_] + R
+    S = 0.5 * (S + S.T)
+    return y, S, float(y @ np.linalg.solve(S, y))
+
+
+RECOVERY_MODES = ("suspend", "reset_pv", "reset_full")
+
+
+def run_eskf(inputs: EstimatorInputs3D, cfg: FilterConfig3D, label: str = "ESKF", gate: bool = False,
+             recovery_after: int | None = None, recovery_mode: str = "suspend") -> EskfHistory3D:
     """Replay the IMU and position-fix streams through the ESKF.
 
     At each IMU time ``t_k`` (k > 0): predict from ``t_{k-1}`` using the
     samples at both ends, then update if a fix exists at exactly ``t_k``. A
     fix at ``t_0`` is applied before any prediction. Initial bias estimates
     are zero; the initial covariance comes from the declared initial stds.
+
+    Robustness options (off by default; same logic as the 2D filter):
+
+    * ``gate``: reject a fix when ``NIS > chi2_3(innovation_gate_prob)``
+      (16.27 at 0.999); a rejected fix is treated exactly like a missing one.
+    * ``recovery_after = N`` (needs ``gate``): when N consecutive fixes fail
+      the gate, assume the *filter* has drifted rather than the fixes.
+      ``recovery_mode`` selects what happens then:
+
+      - ``"suspend"`` (default): stop gating. Apply fixes like the plain
+        filter until one passes the gate on its own, then resume gating. P
+        is not modified. Every fix applied while suspended is flagged in
+        ``recovered``.
+      - ``"reset_pv"``: reset the position/velocity blocks of P to their
+        start-up values (cross-covariances zeroed), then apply the fix.
+      - ``"reset_full"``: reset all of P to its start-up value, then apply.
+
+      The reset modes were measured to *worsen* lockout in 3D (see
+      ``docs/estimation_math.md`` §17); they are kept for that comparison.
     """
+    if recovery_after is not None and (not gate or recovery_after < 1):
+        raise ValueError("recovery_after must be >= 1 and requires gate=True")
+    if recovery_mode not in RECOVERY_MODES:
+        raise ValueError(f"recovery_mode must be one of {RECOVERY_MODES}")
     imu, ini = inputs.imu, inputs.initial
     n = imu.t_ns.size
     fix_at = np.full(n, -1, dtype=np.int64)
@@ -194,27 +234,84 @@ def run_eskf(inputs: EstimatorInputs3D, cfg: FilterConfig3D, label: str = "ESKF"
             raise ValueError("position fix timestamps must lie on the IMU grid")
         fix_at[idx] = np.arange(len(inputs.fixes))
     R = measurement_noise3(cfg)
+    threshold = chi2_3dof_quantile(cfg.innovation_gate_prob) if gate else None
 
     out = {k: np.empty((n, 3)) for k in ("p", "v", "ba", "bg")}
     out_q = np.empty((n, 4))
     out_P = np.empty((n, N_ERR, N_ERR))
     updated = np.zeros(n, dtype=bool)
+    rejected = np.zeros(n, dtype=bool)
+    recovered = np.zeros(n, dtype=bool)
     innov = np.full((n, 3), np.nan)
     S_hist = np.full((n, 3, 3), np.nan)
     nis = np.full(n, np.nan)
 
     x: NominalState = (ini.position.copy(), ini.velocity.copy(), ini.orientation.copy(), np.zeros(3), np.zeros(3))
     P = initial_covariance(inputs, cfg)
+    P0_full = P.copy()
+    P_pv0 = P[0:6, 0:6].copy()
+    suspended = False
     dts = np.diff(imu.t_ns) / 1e9
+    q_cache: dict[float, FloatArray] = {}
+    streak = 0
     for k in range(n):
         if k > 0:
-            x, P = eskf_predict(x, P, imu.accel[k - 1], imu.gyro[k - 1], imu.accel[k], imu.gyro[k], dts[k - 1], cfg)
+            dt = dts[k - 1]
+            Q = q_cache.get(dt)
+            if Q is None:
+                Q = q_cache[dt] = process_noise(cfg, dt)
+            x, P = eskf_predict(x, P, imu.accel[k - 1], imu.gyro[k - 1], imu.accel[k], imu.gyro[k], dt, cfg, Q)
         j = fix_at[k]
         if j >= 0:
-            x, P, innov[k], S_hist[k], nis[k] = eskf_update(x, P, inputs.fixes.position[j], R)
-            updated[k] = True
+            z = inputs.fixes.position[j]
+            apply = True
+            if threshold is not None:
+                y, S, d2 = innovation3(x, P, z, R)
+                if suspended and d2 <= threshold:
+                    suspended = False  # fixes agree with the filter again: resume gating
+                if suspended:
+                    recovered[k] = True  # applied although it fails the gate
+                elif d2 > threshold:
+                    streak += 1
+                    if recovery_after is not None and streak >= recovery_after:
+                        if recovery_mode == "suspend":
+                            suspended = True
+                        elif recovery_mode == "reset_pv":
+                            P = P.copy()
+                            P[0:6, :] = 0.0
+                            P[:, 0:6] = 0.0
+                            P[0:6, 0:6] = P_pv0
+                        else:
+                            P = P0_full.copy()
+                        recovered[k] = True
+                        streak = 0
+                    else:
+                        apply = False
+                        rejected[k] = True
+                        innov[k], S_hist[k], nis[k] = y, S, d2
+                else:
+                    streak = 0
+            if apply:
+                x, P, innov[k], S_hist[k], nis_k = eskf_update(x, P, z, R)
+                nis[k] = d2 if recovered[k] else nis_k  # for a recovery, keep the NIS that failed
+                updated[k] = True
         out["p"][k], out["v"][k], out_q[k], out["ba"][k], out["bg"][k] = x
         out_P[k] = P
     return EskfHistory3D(label=label, t_ns=imu.t_ns.copy(), position=out["p"], velocity=out["v"],
                          orientation=out_q, accel_bias=out["ba"], gyro_bias=out["bg"], P=out_P,
-                         updated=updated, innovation=innov, S=S_hist, nis=nis)
+                         updated=updated, innovation=innov, S=S_hist, nis=nis,
+                         rejected=rejected, recovered=recovered)
+
+
+def run_gated_eskf(inputs: EstimatorInputs3D, cfg: FilterConfig3D) -> EskfHistory3D:
+    """ESKF with a chi^2_3 innovation gate on position fixes."""
+    return run_eskf(inputs, cfg, label="Gated ESKF", gate=True)
+
+
+def run_recovery_eskf(inputs: EstimatorInputs3D, cfg: FilterConfig3D, recovery_after: int | None = None,
+                      mode: str = "suspend") -> EskfHistory3D:
+    """Gated ESKF with lockout recovery after N consecutive rejections."""
+    n = cfg.gate_recovery_after if recovery_after is None else recovery_after
+    names = {"suspend": "suspend gate", "reset_pv": "reset pos/vel P", "reset_full": "reset full P"}
+    return run_eskf(inputs, cfg, label=f"Gated ESKF + recovery (N={n}, {names[mode]})", gate=True,
+                    recovery_after=n, recovery_mode=mode)

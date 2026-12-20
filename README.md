@@ -1,100 +1,233 @@
 # AeroTrace
 
-Resilient aerial navigation and sensor-fusion testbed: a 2D motion simulator,
-an inertial dead-reckoning baseline, a linear Kalman filter, a
-bias-estimating Kalman filter, and an innovation-gated (outlier-rejecting) filter, implemented from first principles in NumPy
-(with a verified C++ port) and evaluated under simulated position-fix outages
-and accelerometer bias.
+**AeroTrace estimates where an aircraft is, and how sure it is, by fusing imperfect sensors.**
 
-**Status:** 2D Python prototype. Results are from synthetic data only.
-See [`docs/experiments.md`](docs/experiments.md) for measured results and
-their limits.
+It is a navigation and sensor-fusion research testbed. Kalman filters are
+built from first principles in NumPy, with a verified C++ port of the 2D
+filters. Each one is tested against a simulator that knows the true answer,
+so every claim about accuracy and honesty is *measured*, not assumed.
 
-## Setup
+> **Status:** 2D and 3D estimators working on **synthetic data**. Real
+> recorded flight data is the next step. Measured results and their limits
+> are in [`docs/experiments.md`](docs/experiments.md).
+
+---
+
+## The problem
+
+An aircraft or drone needs to know its position at every moment, but every
+sensor it carries is flawed:
+
+| Sensor | What it measures | Strength | Weakness |
+|---|---|---|---|
+| **IMU** (accelerometer + gyroscope) | acceleration and rotation rate, ~200×/s | fast, always available, cannot be jammed | small errors add up; position **drifts** without bound |
+| **GPS / GNSS** | position, ~1×/s | does not drift | noisy; can **drop out** (outages) or be **badly wrong** (outliers) |
+
+Neither is good enough alone. **Sensor fusion** combines them so each covers
+the other's weakness. A navigation system must also be **honest**: being
+wrong while *knowing* it is uncertain is safe; being wrong while confident
+is dangerous. AeroTrace measures both accuracy and honesty.
+
+## How it works
+
+```
+  Sensors                              Estimator                        Output
+  ─────────                            ─────────                        ──────
+  Accelerometer ─┐
+  Gyroscope ─────┼──►  Kalman filter: predict with the IMU,    ──►  position, velocity,
+  GPS fixes ─────┘     correct with GPS, check each reading          orientation, sensor biases
+                       (is it trustworthy?), track uncertainty        + honest uncertainty
+```
+
+A **Kalman filter** repeats two steps:
+
+1. **Predict.** Move the estimate forward using the IMU. Uncertainty grows.
+2. **Correct.** When a GPS fix arrives, blend it in, weighted by how much
+   each source is trusted. Uncertainty shrinks.
+
+It always keeps a best guess **and** a measure of how sure it is (the
+covariance).
+
+Every experiment runs against a **simulator** that generates a known "true"
+flight plus realistic noisy sensor readings. Errors can therefore be
+measured exactly, over hundreds of random runs, with the true answer never
+visible to the estimators.
+
+## What has been built
+
+Each step tests one way the real world goes wrong, and whether the filter
+copes *and stays honest*:
+
+| Step | Real-world problem | What was built | Result (synthetic, many seeds) |
+|---|---|---|---|
+| 2D baseline | IMU alone drifts | dead reckoning vs. linear Kalman filter | filter holds about 1.2 m median RMSE with 2 m GPS noise |
+| GPS outage | fixes disappear | covariance grows honestly during gaps | the filter coasts on the IMU and knows it is less sure |
+| Sensor bias | accelerometer has a built-in offset | bias-estimating Kalman filter | learns the offset and removes the drift it caused |
+| Bias drift | that offset wanders | bias modelled as a random walk | keeps tracking the moving bias |
+| Outliers | some GPS fixes are garbage | innovation gate (reject surprising fixes) | 20 m outliers at 10 %: error 3.5 → 1.3 m, honesty restored (NEES 28 → 4.2) |
+| Gate lockout | a fooled gate rejects all good fixes | recovery after N rejections; Huber weighting | lockout on burst stress test: 34.5 % → 0 % (N = 5) |
+| 3D simulator | real aircraft tilt, turn and feel gravity | quaternion toolkit, 3D IMU + GPS simulation, strapdown integration | perfect sensors integrate back to the truth within 1 mm over 20 s |
+| 3D filter | orientation is nonlinear | error-state Kalman filter (ESKF), 15 error states | position 2.2 m, tilt 0.33°, heading 2.3°, honest (NEES 15.2 vs 15); IMU-only: 2.6 km |
+| 3D robustness | outliers and lockout in 3D | χ² gate + "suspend the gate" lockout recovery for the ESKF | lockout on burst stress tests: up to 43 % → 0 %; the 2D-style reset made it worse (59 %); honesty only partly restored with frequent outliers |
+| C++ port | flight software is C++ | 2D filters in C++17 / Eigen | matches Python to ~1e-13 m |
+
+## Quick start
+
+**1. Install** (Python 3.12):
 
 ```bash
 python3.12 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
+```
+
+**2. Run the tests:**
+
+```bash
 .venv/bin/pytest
 ```
 
-## C++ implementation
-
-The same three estimators are implemented in C++17 with Eigen, and verified
-against the Python reference to within floating-point rounding (about 1e-13 m
-over 12,001 steps). Details are in [`docs/cpp_port.md`](docs/cpp_port.md).
-
-```bash
-cmake -S . -B build -G Ninja      # fetches pinned Eigen and GoogleTest
-cmake --build build
-ctest --test-dir build            # C++ unit tests
-.venv/bin/pytest                  # Python tests, incl. C++ vs Python agreement
-```
-
-## Run an experiment
+**3. Run your first experiment:** a 2D flight with a 30 s GPS outage,
+comparing dead reckoning with the Kalman filter.
 
 ```bash
 .venv/bin/python -m aerotrace.experiments.run_2d --config configs/synthetic_outage.yaml
-.venv/bin/python -m aerotrace.experiments.run_2d --config configs/synthetic_outage.yaml --trials 200
 ```
 
-This writes metrics, estimator histories, and three figures (trajectory,
-error with uncertainty, and innovations) to `results/<config name>/`.
+Results (metrics as JSON and figures as PNG) are written to
+`results/<experiment name>/`. Every result file records the config, the
+random seed and the exact code version that produced it.
 
-Accelerometer-bias sweep, comparing the plain filter with the bias-estimating filter:
-
-```bash
-.venv/bin/python -m aerotrace.experiments.bias_sweep --config configs/synthetic_outage.yaml --trials 200
-```
-
-Drifting-bias sweep (plain filter, bias filter assuming a constant bias, and bias filter modeling drift):
-
-```bash
-.venv/bin/python -m aerotrace.experiments.drift_sweep --config configs/synthetic_outage.yaml --trials 200
-```
-
-Position-fix outliers, comparing the plain filter with the innovation-gated filter:
-
-```bash
-.venv/bin/python -m aerotrace.experiments.outlier_sweep --config configs/synthetic_outage.yaml --outlier-std 20 --trials 200
-```
-
-3D simulator preview (simulated flight, IMU readings, and IMU-only drift):
-
-```bash
-.venv/bin/python -m aerotrace.experiments.run_sim3d --config configs/sim3d_default.yaml --trials 30
-```
-
-3D error-state Kalman filter (IMU + position fixes; nominal, and with IMU biases plus a 30 s outage):
+**4. Try the 3D filter:**
 
 ```bash
 .venv/bin/python -m aerotrace.experiments.run_eskf3d --config configs/sim3d_default.yaml --trials 50
-.venv/bin/python -m aerotrace.experiments.run_eskf3d --config configs/sim3d_bias_outage.yaml --trials 50
 ```
 
-Gate-lockout study (gated filter vs. lockout recovery and Huber down-weighting, on an outlier-burst stress test and under normal outlier conditions):
+## All experiments
+
+Every experiment is reproducible: the same config and seed give the same
+numbers. `--trials N` runs N random seeds; the same seeds are used for every
+estimator being compared.
+
+**2D**
 
 ```bash
+# Dead reckoning vs. Kalman filter (one run, or many seeds)
+.venv/bin/python -m aerotrace.experiments.run_2d --config configs/synthetic_outage.yaml --trials 200
+# Accelerometer bias: plain filter vs. bias-estimating filter
+.venv/bin/python -m aerotrace.experiments.bias_sweep --config configs/synthetic_outage.yaml --trials 200
+# Drifting bias: constant-bias model vs. random-walk model
+.venv/bin/python -m aerotrace.experiments.drift_sweep --config configs/synthetic_outage.yaml --trials 200
+# GPS outliers: plain filter vs. innovation-gated filter
+.venv/bin/python -m aerotrace.experiments.outlier_sweep --config configs/synthetic_outage.yaml --outlier-std 20 --trials 200
+# Gate lockout: recovery after N rejections vs. Huber weighting
 .venv/bin/python -m aerotrace.experiments.lockout_study --trials 200
 ```
 
-## Layout
+**3D**
 
-| Path | Contents |
-| --- | --- |
-| `python/aerotrace/simulation/` | Analytic 2D and 3D ground truth; synthetic accelerometer, gyroscope and position fixes; outages, outliers, stress bursts |
-| `python/aerotrace/geometry/` | 3D rotations: quaternions, rotation matrices, axis-angle (conventions in `docs/estimation_math.md` §14) |
-| `python/aerotrace/estimation/` | Dead reckoning, linear Kalman filters (plain, bias-estimating, gated/robust), 3D strapdown integration, and a 3D error-state Kalman filter, NumPy from first principles |
-| `python/aerotrace/evaluation/` | RMSE, drift, uncertainty and NEES against ground truth |
-| `python/aerotrace/visualization/` | Matplotlib figures |
-| `include/aerotrace/`, `src/` | C++ estimators, I/O, and the `aerotrace_replay` program |
-| `tests/cpp/` | GoogleTest suite |
-| `configs/` | Scenario definitions (seed, rates, noise, outages) |
+```bash
+# Simulated flight, IMU readings, and how fast IMU-only navigation drifts
+.venv/bin/python -m aerotrace.experiments.run_sim3d --config configs/sim3d_default.yaml --trials 30
+# Error-state Kalman filter: nominal, and with IMU biases + a 30 s outage
+.venv/bin/python -m aerotrace.experiments.run_eskf3d --config configs/sim3d_default.yaml --trials 50
+.venv/bin/python -m aerotrace.experiments.run_eskf3d --config configs/sim3d_bias_outage.yaml --trials 50
+# Outlier gating and lockout recovery in the ESKF (runs seeds in parallel)
+.venv/bin/python -m aerotrace.experiments.lockout_study3d --trials 100
+```
+
+**C++** (2D filters; needs CMake and Ninja; Eigen and GoogleTest are fetched at pinned versions)
+
+```bash
+cmake -S . -B build -G Ninja
+cmake --build build
+ctest --test-dir build      # C++ unit tests
+.venv/bin/pytest            # includes the C++ vs. Python agreement check
+```
+
+## Project layout
+
+The code is split into layers that only depend downward. Estimators never
+see ground truth: they receive only an `EstimatorInputs` object (IMU
+samples, GPS fixes, initial estimate).
+
+| Path | What is in it |
+|---|---|
+| `python/aerotrace/simulation/` | the "true" flight (2D and 3D) and fake sensors: accelerometer, gyroscope, GPS, outages, outliers, stress bursts |
+| `python/aerotrace/geometry/` | 3D rotation math (quaternions); conventions in `docs/estimation_math.md` §14 |
+| `python/aerotrace/estimation/` | the estimators: dead reckoning, 2D Kalman filters (plain, bias-estimating, gated, robust), 3D strapdown, 3D error-state Kalman filter |
+| `python/aerotrace/evaluation/` | scoring against the truth: RMSE, drift, NEES, tilt and heading error |
+| `python/aerotrace/visualization/` | plots (presentation only) |
+| `python/aerotrace/experiments/` | command-line experiments: simulate → estimate → evaluate → plot |
+| `configs/` | scenario files: seed, sensor rates, noise levels, outages, filter settings |
+| `include/`, `src/`, `tests/cpp/` | C++ implementation and its GoogleTest suite |
 | `tests/python/` | pytest suite |
-| `python/aerotrace/experiments/` | End-to-end runner (simulate, estimate, evaluate, plot) |
-| `docs/estimation_math.md` | Derivation of every filter equation and design choice |
-| `docs/experiments.md` | Scenarios, metric definitions, measured results |
-| `docs/cpp_port.md` | C++ design decisions and verification against Python |
+| `docs/` | the math, the experiments, and the C++ notes |
 
-All data is currently synthetic. "Position fixes" are synthetic GNSS-like
-Cartesian observations, not real satellite measurements.
+## How correctness is checked
+
+* **Tests with known answers.** For example: a 90° left turn sends east to
+  north; a gyro bias produces exactly the textbook drift `g·b·t³/6`; perfect
+  sensors integrate back to the true flight.
+* **Mutation testing.** Bugs are injected on purpose (wrong signs, wrong
+  frames, swapped conventions) to prove the tests catch them. Tests that
+  failed to catch one were strengthened.
+* **Statistical honesty checks.**
+  * **NEES** asks whether the filter's confidence matches its real errors.
+  * **NIS** asks whether each GPS reading is as surprising as the filter
+    expected.
+  * Both are checked over many seeds against their theoretical values.
+* **Cross-language agreement.** The C++ filters must match Python on
+  identical inputs.
+* **Bit-identical regression.** New features are switched off by default
+  and verified not to change any earlier result.
+* **Continuous integration.** GitHub Actions builds the C++ and runs both
+  test suites on every push.
+
+## Glossary
+
+| Term | Meaning |
+|---|---|
+| **IMU** | Inertial measurement unit: an accelerometer plus a gyroscope |
+| **Dead reckoning / strapdown** | Working out position from the IMU alone by adding up motion; drifts over time |
+| **Kalman filter** | Algorithm that blends predictions and measurements, weighted by their uncertainty |
+| **ESKF** | Error-state Kalman filter: propagates the best guess with full 3D physics and runs the Kalman math on its small errors |
+| **Bias** | A constant or slowly changing offset in a sensor's readings |
+| **Outage / outlier** | A missing GPS fix / a badly wrong GPS fix |
+| **Innovation** | The difference between a measurement and what the filter predicted ("the new information") |
+| **Gating** | Rejecting a measurement whose innovation is too surprising (NIS above a χ² threshold) |
+| **Lockout** | When a gated filter, already off course, rejects every good measurement and cannot recover |
+| **RMSE** | Root-mean-square error: typical size of the error |
+| **NEES / NIS** | Honesty scores. Error (or innovation) measured in units of the filter's own uncertainty. Honest value = number of dimensions |
+| **Tilt / heading** | Roll and pitch error / yaw (compass direction) error |
+
+## Limits (read before quoting results)
+
+* **All data is synthetic.** "GPS fixes" are simulated Cartesian positions,
+  not real satellite measurements, and the noise models are documented
+  assumptions.
+* The simulated motion is smooth; there is no vibration, Earth rotation or
+  gravity variation.
+* Filters are mostly tested *matched*: they know the true noise levels.
+* Heading is only observable while the vehicle accelerates or turns. There
+  is no magnetometer; heading will come from motion and, later, a camera.
+* The C++ port covers the 2D filters only.
+
+## Next steps
+
+* Run the 3D filter on **real recorded drone data** (the public EuRoC MAV
+  dataset: real IMU and stereo camera, with a precise reference
+  trajectory).
+* Use **camera images** as an additional sensor (visual-inertial aiding).
+* Port the 3D filter to **C++**.
+* Compare a **learned sensor-reliability model** against the classical
+  gating and recovery baseline built here.
+
+## Documentation
+
+* [`docs/estimation_math.md`](docs/estimation_math.md): every equation
+  derived and explained, from the 2D filter to the 3D ESKF.
+* [`docs/experiments.md`](docs/experiments.md): every experiment's setup,
+  measured results, findings and limits.
+* [`docs/cpp_port.md`](docs/cpp_port.md): C++ design and verification
+  against Python.

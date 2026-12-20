@@ -279,3 +279,21 @@ def test_invalid_inputs_rejected() -> None:
         integrate_body_rate(quat_identity(), np.zeros(3), 0.0)
     with pytest.raises(ValueError):
         quat_from_rotmat(np.eye(4))
+
+
+def test_fast_single_item_paths_match_the_reference_functions() -> None:
+    """geometry.fast is used inside per-sample loops; it must give the same
+    answers as the tested batch functions."""
+    from aerotrace.geometry import fast
+
+    qs, ps = _random_quats(300, 21), _random_quats(300, 22)
+    phis = _random_rotvecs(300, 23)
+    for q, p, phi in zip(qs, ps, phis):
+        np.testing.assert_allclose(fast.qmul(p, q), quat_multiply(p, q), atol=1e-15)
+        np.testing.assert_allclose(fast.qexp(phi), quat_exp(phi), atol=1e-15)
+        np.testing.assert_allclose(fast.rotmat(q), quat_to_rotmat(q), atol=1e-15)
+        np.testing.assert_allclose(fast.skew3(phi), skew(phi), atol=0)
+        np.testing.assert_allclose(fast.integrate_rate(q, phi, 0.01), integrate_body_rate(q, phi, 0.01), atol=1e-15)
+    for theta in (0.0, 1e-9, 1e-6 * (1 - 1e-9), 1e-6 * (1 + 1e-9)):
+        v = np.array([0.36, -0.48, 0.8]) * theta
+        np.testing.assert_allclose(fast.qexp(v), quat_exp(v), atol=1e-18)

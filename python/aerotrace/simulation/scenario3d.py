@@ -4,9 +4,9 @@ Random-number policy (same idea as 2D, independent list): one master seed
 is expanded with ``SeedSequence.spawn`` into named streams in a **fixed
 order**. Do not reorder; append new sources at the end.
 
-    0: accelerometer noise       3: initial-estimate error
-    1: gyroscope noise           4: accelerometer-bias random walk
-    2: position-fix noise        5: gyroscope-bias random walk
+    0: accelerometer noise       3: initial-estimate error        6: position-fix outliers
+    1: gyroscope noise           4: accelerometer-bias random walk 7: stress perturbations
+    2: position-fix noise        5: gyroscope-bias random walk       (``stress3d.py``)
 """
 
 from __future__ import annotations
@@ -18,7 +18,12 @@ import numpy as np
 from aerotrace.config3d import Scenario3DConfig
 from aerotrace.geometry import quat_exp, quat_multiply
 from aerotrace.simulation.outages import outage_mask
-from aerotrace.simulation.sensors3d import simulate_bias3, simulate_imu, simulate_position_fixes3
+from aerotrace.simulation.sensors3d import (
+    inject_outliers3,
+    simulate_bias3,
+    simulate_imu,
+    simulate_position_fixes3,
+)
 from aerotrace.simulation.trajectory import make_time_grid
 from aerotrace.simulation.trajectory3d import AnalyticTrajectory3D
 from aerotrace.types3d import (
@@ -29,7 +34,8 @@ from aerotrace.types3d import (
     Scenario3D,
 )
 
-STREAM_ORDER_3D = ("accel", "gyro", "position_fix", "initial", "accel_bias_walk", "gyro_bias_walk")
+STREAM_ORDER_3D = ("accel", "gyro", "position_fix", "initial", "accel_bias_walk", "gyro_bias_walk",
+                   "outliers", "stress")
 
 
 def make_rngs3d(seed: int) -> dict[str, np.random.Generator]:
@@ -71,6 +77,7 @@ def build_scenario3d(config: Scenario3DConfig) -> Scenario3D:
     fix_c = config.position_fix
     all_fixes = simulate_position_fixes3(truth, timing.fix_decimation, fix_c.horizontal_std,
                                          fix_c.vertical_std, rngs["position_fix"])
+    all_fixes, is_outlier = inject_outliers3(all_fixes, fix_c.outlier_prob, fix_c.outlier_std, rngs["outliers"])
     available = ~outage_mask(all_fixes.t_ns, config.outages_s)
     available.setflags(write=False)
     fixes = PositionFixStream3D(all_fixes.t_ns[available].copy(), all_fixes.position[available].copy())
@@ -85,4 +92,5 @@ def build_scenario3d(config: Scenario3DConfig) -> Scenario3D:
         fix_available=available,
         outage_windows_s=config.outages_s,
         seed=config.seed,
+        fix_is_outlier=is_outlier,
     )

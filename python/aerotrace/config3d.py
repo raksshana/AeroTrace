@@ -42,6 +42,8 @@ import yaml
 from aerotrace.config import (
     ConfigError,
     TimingConfig,
+    _count,
+    _gate_prob,
     _nonneg,
     _parse_outages,
     _parse_timing,
@@ -114,6 +116,8 @@ class Imu3DConfig:
 class PositionFix3DConfig:
     horizontal_std: float  # m, x and y
     vertical_std: float  # m, z
+    outlier_prob: float = 0.0  # probability a fix is an outlier
+    outlier_std: float = 0.0  # m per axis, extra error of an outlier
 
 
 @dataclass(frozen=True)
@@ -136,6 +140,12 @@ class FilterConfig3D:
         accel_bias_initial_std, gyro_bias_initial_std: prior std of each
             bias component (initial bias estimate is 0).
         horizontal_std, vertical_std: assumed position-fix noise (m) -> R.
+        innovation_gate_prob: gated variants only. A fix is rejected when its
+            NIS exceeds the chi^2_3 quantile at this probability (0.999 ->
+            16.27), so an honest filter wrongly rejects 0.1 % of good fixes.
+        gate_recovery_after: recovery variant only. After this many
+            consecutive gate failures, the position/velocity uncertainty is
+            reset to its start-up value and the fix is applied.
     """
 
     accel_noise_std: float
@@ -146,6 +156,8 @@ class FilterConfig3D:
     gyro_bias_rw_std: float = 0.0
     accel_bias_initial_std: float = 0.05
     gyro_bias_initial_std: float = 0.005
+    innovation_gate_prob: float = 0.999
+    gate_recovery_after: int = 5
 
 
 @dataclass(frozen=True)
@@ -224,11 +236,16 @@ def config3d_from_dict(d: dict[str, Any]) -> Scenario3DConfig:
             accel_bias_rw_std=_nonneg(imu_d.get("accel_bias_rw_std", 0.0), "imu.accel_bias_rw_std"),
             gyro_bias_rw_std=_nonneg(imu_d.get("gyro_bias_rw_std", 0.0), "imu.gyro_bias_rw_std"),
         )
-        fix_d = _take(d["position_fix"], {"horizontal_std", "vertical_std"}, "position_fix")
+        fix_d = _take(d["position_fix"], {"horizontal_std", "vertical_std", "outlier_prob", "outlier_std"},
+                      "position_fix")
         fix = PositionFix3DConfig(
             horizontal_std=_nonneg(fix_d["horizontal_std"], "position_fix.horizontal_std"),
             vertical_std=_nonneg(fix_d["vertical_std"], "position_fix.vertical_std"),
+            outlier_prob=_nonneg(fix_d.get("outlier_prob", 0.0), "position_fix.outlier_prob"),
+            outlier_std=_nonneg(fix_d.get("outlier_std", 0.0), "position_fix.outlier_std"),
         )
+        if fix.outlier_prob > 1.0:
+            raise ConfigError("'position_fix.outlier_prob' must be <= 1")
         ini_d = _take(d["initial"], {"position_std", "velocity_std", "attitude_std"}, "initial")
         initial = Initial3DConfig(
             position_std=_positive(ini_d["position_std"], "initial.position_std"),
@@ -258,7 +275,7 @@ def filter3d_from_dict(d: dict[str, Any]) -> FilterConfig3D:
         raise ConfigError("missing required section 'filter'")
     f = _take(d["filter"], {"accel_noise_std", "gyro_noise_std", "horizontal_std", "vertical_std",
                             "accel_bias_rw_std", "gyro_bias_rw_std", "accel_bias_initial_std",
-                            "gyro_bias_initial_std"}, "filter")
+                            "gyro_bias_initial_std", "innovation_gate_prob", "gate_recovery_after"}, "filter")
     try:
         return FilterConfig3D(
             # Strictly positive: they set Q and R, which must keep P / S invertible.
@@ -270,6 +287,8 @@ def filter3d_from_dict(d: dict[str, Any]) -> FilterConfig3D:
             gyro_bias_rw_std=_nonneg(f.get("gyro_bias_rw_std", 0.0), "filter.gyro_bias_rw_std"),
             accel_bias_initial_std=_positive(f.get("accel_bias_initial_std", 0.05), "filter.accel_bias_initial_std"),
             gyro_bias_initial_std=_positive(f.get("gyro_bias_initial_std", 0.005), "filter.gyro_bias_initial_std"),
+            innovation_gate_prob=_gate_prob(f.get("innovation_gate_prob", 0.999)),
+            gate_recovery_after=_count(f.get("gate_recovery_after", 5), "filter.gate_recovery_after"),
         )
     except KeyError as exc:
         raise ConfigError(f"missing required key {exc} in 'filter'") from exc
