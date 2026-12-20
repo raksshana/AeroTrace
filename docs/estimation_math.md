@@ -510,3 +510,193 @@ Consequences:
 
 Both remedies use only quantities the filter has in flight (NIS, P0, a
 count). Neither sees ground truth or outlier labels.
+
+## 14. 3D rotations: conventions and quaternion toolkit
+
+Code: `python/aerotrace/geometry/rotations.py`; tests:
+`tests/python/test_rotations.py`. This is the foundation for the 3D
+filter. No estimator uses it yet.
+
+### Conventions (fixed for the whole project)
+
+| Item | Choice |
+|---|---|
+| World frame W | ENU: x east, y north, z up (right-handed) |
+| Body frame B | FLU: x forward, y left, z up (right-handed) |
+| Quaternion | Hamilton, scalar first: `q = [w, x, y, z]` |
+| Meaning of an orientation | `v_W = R(q) v_B`: body → world. Columns of R = body axes in world coordinates |
+| Composition | `R(p ⊗ q) = R(p) R(q)` (q applied first) |
+| Gyro (body rate) update | `q ← q ⊗ Exp(ω_B dt)` (right multiplication) |
+| Euler angles | display only; Z-Y-X, `R = Rz(yaw) Ry(pitch) Rx(roll)`; right-hand rule about FLU axes, so **positive pitch = nose down**, positive yaw = turn left |
+| Uniqueness | q and −q are the same rotation; "unique" outputs use w ≥ 0 |
+
+### Why quaternions
+
+A rotation has 3 degrees of freedom. Euler angles use 3 numbers but break
+at ±90° pitch (gimbal lock), where roll and yaw stop being separately
+defined. Rotation matrices use 9 numbers, and rounding slowly makes them
+non-orthogonal. A unit quaternion uses 4 numbers, has no singularity, and
+is repaired by dividing by its length. Estimation uses quaternions;
+Euler angles are only for showing results to people.
+
+### The key formulas
+
+Rotation by angle θ about unit axis n, and the exponential map from a
+rotation vector φ = θ n:
+
+```
+Exp(φ) = [cos(θ/2), sin(θ/2) n]          θ = |φ|
+Log(q) = θ n,  θ = 2 atan2(|v|, w),  after choosing w ≥ 0 (shortest rotation)
+```
+
+For |φ| below 1e-6 rad, both use Taylor series, so φ = 0 is exact and
+tiny rotations keep full precision.
+
+Hamilton product: `p ⊗ q = [pw qw − pv·qv, pw qv + qw pv + pv × qv]`.
+
+Small-angle linearization, which the error-state filter relies on:
+
+```
+R(Exp(δθ)) ≈ I + [δθ]×        (error is second order in |δθ|)
+```
+
+Here `[a]×` is the cross-product (skew) matrix, `[a]× b = a × b`.
+
+### Gravity and the accelerometer
+
+An accelerometer measures *specific force*, the non-gravitational
+acceleration, in the body frame:
+
+```
+f_B = Rᵀ (a_W − g_W),     g_W = [0, 0, −9.81] m/s²
+```
+
+At rest (`a_W = 0`) it reads `+9.81` along world-up, expressed in body
+axes. The 3D filter inverts this: `a_W = R f_B + g_W`. An orientation
+error δ leaves `2 g sin(δ/2) ≈ g δ` of gravity uncancelled: 0.171 m/s² for
+1°, which is about 3× the accelerometer bias used in the bias experiments.
+A test checks this number.
+
+### How the conventions are pinned down
+
+Rotation bugs usually come from mixing conventions, and they produce
+answers that look plausible but are wrong. The tests therefore include
+hand-computed cases:
+
+* +90° about up sends east to north.
+* A vehicle yawed to face north has forward = north and left = west.
+* `qz90 ⊗ qx90` sends the left axis up; the reverse order sends it west.
+* Positive pitch points the nose below the horizon.
+* At rest, tilted, the accelerometer reads gravity on the expected axes.
+* A body roll rate, while facing north, rolls about north rather than
+  east (right multiplication).
+
+They also check properties on many random rotations:
+
+* R is orthonormal with determinant +1.
+* `R(q) v` equals the sandwich `q ⊗ [0, v] ⊗ q*`.
+* `R(p ⊗ q) = R(p) R(q)`.
+* Matrix ↔ quaternion and Exp ↔ Log round trips, including near 180° and
+  near 0.
+
+Seven deliberately injected convention bugs were each caught:
+
+* a partly transposed R;
+* the JPL cross-product sign;
+* the gyro applied in the world frame;
+* the full angle used instead of the half angle;
+* Log not returning the shortest rotation;
+* a Shepperd branch sign;
+* the Euler pitch sign.
+
+The tests also found a real bug before commit: Euler extraction at exactly
+±90° pitch divided ~0 by ~0. At gimbal lock it now sets roll = 0 and puts
+the rotation into yaw.
+
+## 15. 3D simulator and strapdown integration
+
+Code: `simulation/trajectory3d.py`, `simulation/sensors3d.py`,
+`simulation/scenario3d.py`, `estimation/strapdown.py`; config
+`configs/sim3d_default.yaml`; tests `tests/python/test_sim3d.py`.
+
+### Ground truth
+
+Everything is analytic, as in 2D, so the answer key has no integration
+error. Position is the 2D figure-eight plus a sinusoidal altitude.
+Orientation comes from smooth roll, pitch and yaw profiles,
+`R = Rz(yaw) Ry(pitch) Rx(roll)`. Orientation is prescribed independently of
+the path, like a multirotor that can point anywhere; it is not a
+coordinated-flight model.
+
+The body-frame angular rate, which is what a perfect gyro reads, is exact
+from the Euler-angle rates:
+
+```
+ωx = φ' − ψ' sin θ
+ωy = θ' cos φ + ψ' sin φ cos θ
+ωz = −θ' sin φ + ψ' cos φ cos θ
+```
+
+A test checks this against the rotation actually implied by the
+quaternion, `Log(q(t−h)* ⊗ q(t+h)) / 2h`, to 1e-8 rad/s. The specific force
+is `f_B = Rᵀ (a_W − g_W)`.
+
+### Sensors
+
+```
+gyro:   ω_meas = ω_B + b_g + n_g        accel: f_meas = f_B + b_a + n_a
+fix:    z = p_W + v,  v ~ N(0, diag(σh², σh², σv²))
+```
+
+Biases are constant or random walks; each source has its own random
+stream. Default noise is the EuRoC ADIS16448 density from its
+`sensor.yaml`, times √200 Hz. Samples are instantaneous values at the
+sample time.
+
+The initial attitude error is drawn as a body-frame rotation vector
+`δθ ~ N(0, σ² I)` with `q_true = q_est ⊗ Exp(δθ)`. This is the same error
+definition the error-state filter will use.
+
+### Strapdown integration: why trapezoidal
+
+One step uses the IMU samples at both ends of the interval:
+
+```
+q⁺ = q ⊗ Exp(½(ω_k + ω_{k+1}) dt)
+a  = ½(R(q) f_k + R(q⁺) f_{k+1}) + g
+v⁺ = v + a dt,     p⁺ = p + v dt + ½ a dt²
+```
+
+With **perfect** simulated IMU data at 200 Hz over 20 s:
+
+| Scheme | Position error | Accuracy order |
+|---|---|---|
+| Hold sample k constant over the step (zero-order hold, as in the 2D filter) | 0.55 m | first: error halves when the rate doubles |
+| Trapezoid (above) | ~0.1 mm | second: error quarters when the rate doubles; a test checks this |
+
+The trapezoid is causal: the step to `t_{k+1}` runs when sample `k+1`
+arrives.
+
+### Closing the loop
+
+The tests feed the simulated IMU back into the integrator:
+
+* Perfect IMU plus the true start reproduces the truth: < 1 mm after 20 s,
+  < 1e-6 rad attitude error.
+* A roll-rate gyro bias `b` on a level, still IMU gives a y-drift of exactly
+  `−g b t³/6`. This is the "tilt leaks gravity" effect, with the predicted
+  sign and size (−1.635 m after 10 s for b = 1e-3 rad/s).
+* An accelerometer bias gives `½ b t²`.
+
+Ten deliberately injected bugs were each caught:
+
+* gyro formula signs and terms;
+* the gravity sign in the sensor and in the integrator;
+* the specific force in the world frame instead of the body frame;
+* zero-order hold instead of the trapezoid;
+* the gyro rate not averaged;
+* vertical noise on the wrong axis;
+* the wrong initial std;
+* the gyro sharing the accelerometer's random stream.
+
+The last one first survived and led to a stronger independence test.

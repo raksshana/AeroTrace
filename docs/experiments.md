@@ -627,3 +627,57 @@ dominates on every measure.
   because the burst itself is a bias no filter models.
 * All of this is Python-only; the C++ port does not include gating yet.
 
+## 3D simulator preview: IMU-only drift
+
+**Question.** How fast does pure inertial (IMU-only) navigation drift in
+3D with realistic sensor noise? This motivates the 3D filter. No filter is
+involved yet.
+
+**Command.**
+
+```bash
+.venv/bin/python -m aerotrace.experiments.run_sim3d --config configs/sim3d_default.yaml --trials 30
+```
+
+**Setup.**
+
+* `sim3d_default.yaml`: figure-eight with altitude changes, roll ±17°,
+  pitch ±8.6°, yaw turning about one full turn in 120 s.
+* IMU at 200 Hz with EuRoC-like noise and no biases.
+* Strapdown integration (§15 of `estimation_math.md`) with no position
+  fixes.
+* Two starting conditions, on the same 30 seeds:
+  * **true start**: an idealization that isolates the effect of IMU noise;
+  * **realistic start**: initial errors of 2 m, 0.5 m/s and 0.035 rad
+    (about 2°) per axis.
+
+### Results (measured, 30 seeds; median [5th, 95th percentile] position error)
+
+| Time | Noise only, true start | Noise + realistic start |
+|---|---|---|
+| 10 s | 0.13 m [0.08, 0.28] | 20 m [3.4, 34] |
+| 30 s | 2.0 m [0.67, 4.0] | 171 m [41, 323] |
+| 60 s | 11.8 m [4.4, 25.9] | 681 m [153, 1264] |
+| 120 s | 69 m [14, 132] | 2725 m [613, 5011] |
+
+### Findings
+
+1. **IMU-only navigation is unusable beyond seconds to tens of seconds,**
+   even with no bias at all. With a perfect start, gyro noise alone tilts
+   the attitude estimate as a random walk, and the resulting gravity leak
+   grows the position error roughly as t^2.5 (69 m after 2 minutes).
+
+2. **The initial attitude error dominates everything.** A ~2° tilt error
+   leaks about g·0.035 ≈ 0.34 m/s² of gravity into the horizontal
+   acceleration from the first instant, so the error grows as ½·0.34·t²:
+   2.7 km after 2 minutes. This is 40× worse than the noise-only case.
+
+3. **Consequence for the 3D filter.** It must estimate orientation
+   (especially tilt), not just position and velocity, and it must correct
+   orientation using position fixes. Tilt is observable from position fixes
+   only while the vehicle is moving and accelerating: the same effect as
+   bias observability in 2D.
+
+**Limits.** Synthetic, smooth motion; no biases (they would make drift
+worse); 30 seeds; constant gravity; no Earth rotation.
+

@@ -1,0 +1,220 @@
+"""Data containers for the 3D simulator and estimators.
+
+Same information boundary as the 2D containers in ``types.py``:
+:class:`GroundTruth3D` is the answer key (simulator and evaluation only);
+:class:`EstimatorInputs3D` is everything an estimator may see.
+
+Frames and conventions are those of ``aerotrace.geometry.rotations``:
+world W = ENU, body B = FLU, quaternions ``[w, x, y, z]`` (Hamilton) that
+rotate body vectors into the world frame.
+
+Array conventions: ``N`` IMU samples, ``M`` position fixes, float64, frozen
+and read-only like the 2D containers.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from numpy.typing import NDArray
+
+from aerotrace.types import FloatArray, IntArray, _check_times, _freeze, ns_to_s
+
+#: Gravity in the world (ENU) frame, m/s^2. A constant magnitude of 9.81 is
+#: used everywhere (simulator and estimators); real gravity varies with
+#: latitude and altitude by ~0.5 %, which is not modelled.
+GRAVITY_MAGNITUDE = 9.81
+GRAVITY_W: FloatArray = np.array([0.0, 0.0, -GRAVITY_MAGNITUDE])
+GRAVITY_W.setflags(write=False)
+
+
+def _check_rows(arr: np.ndarray, n: int, width: int, name: str) -> None:
+    if arr.shape != (n, width):
+        raise ValueError(f"{name} must have shape ({n}, {width}), got {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"{name} contains non-finite values")
+
+
+def _check_unit_quats(q: np.ndarray, name: str) -> None:
+    if not np.allclose(np.linalg.norm(q, axis=-1), 1.0, atol=1e-9):
+        raise ValueError(f"{name} must contain unit quaternions")
+
+
+@dataclass(frozen=True)
+class GroundTruth3D:
+    """True 3D motion sampled on the IMU time grid (the answer key).
+
+    Attributes:
+        t_ns: (N,) sample times, integer ns.
+        position: (N, 3) position in W (m).
+        velocity: (N, 3) velocity in W (m/s).
+        acceleration: (N, 3) kinematic acceleration in W (m/s^2); excludes gravity.
+        orientation: (N, 4) unit quaternion, body -> world.
+        angular_rate: (N, 3) angular velocity in B (rad/s): what a perfect
+            gyroscope reads.
+        specific_force: (N, 3) ``R^T (a - g)`` in B (m/s^2): what a perfect
+            accelerometer reads (9.81 up when at rest).
+        accel_bias: (N, 3) true accelerometer bias (m/s^2), or None.
+        gyro_bias: (N, 3) true gyroscope bias (rad/s), or None.
+    """
+
+    t_ns: IntArray
+    position: FloatArray
+    velocity: FloatArray
+    acceleration: FloatArray
+    orientation: FloatArray
+    angular_rate: FloatArray
+    specific_force: FloatArray
+    accel_bias: FloatArray | None = None
+    gyro_bias: FloatArray | None = None
+
+    def __post_init__(self) -> None:
+        _check_times(self.t_ns, "GroundTruth3D")
+        n = self.t_ns.size
+        for name in ("position", "velocity", "acceleration", "angular_rate", "specific_force"):
+            _check_rows(getattr(self, name), n, 3, f"GroundTruth3D.{name}")
+        _check_rows(self.orientation, n, 4, "GroundTruth3D.orientation")
+        _check_unit_quats(self.orientation, "GroundTruth3D.orientation")
+        _freeze(self.t_ns, self.position, self.velocity, self.acceleration, self.orientation,
+                self.angular_rate, self.specific_force)
+        for name in ("accel_bias", "gyro_bias"):
+            arr = getattr(self, name)
+            if arr is not None:
+                _check_rows(arr, n, 3, f"GroundTruth3D.{name}")
+                _freeze(arr)
+
+    @property
+    def t(self) -> FloatArray:
+        return ns_to_s(self.t_ns)  # type: ignore[return-value]
+
+
+@dataclass(frozen=True)
+class ImuStream3D:
+    """Synthetic strapdown IMU samples, in the body frame.
+
+    Sample ``k`` is taken at ``t_ns[k]``.
+
+    Attributes:
+        t_ns: (N,) sample times, integer ns.
+        accel: (N, 3) measured specific force in B (m/s^2): truth + bias + noise.
+            Includes the reaction to gravity: a level IMU at rest reads ~[0, 0, 9.81].
+        gyro: (N, 3) measured angular rate in B (rad/s): truth + bias + noise.
+    """
+
+    t_ns: IntArray
+    accel: FloatArray
+    gyro: FloatArray
+
+    def __post_init__(self) -> None:
+        _check_times(self.t_ns, "ImuStream3D")
+        _check_rows(self.accel, self.t_ns.size, 3, "ImuStream3D.accel")
+        _check_rows(self.gyro, self.t_ns.size, 3, "ImuStream3D.gyro")
+        _freeze(self.t_ns, self.accel, self.gyro)
+
+    @property
+    def t(self) -> FloatArray:
+        return ns_to_s(self.t_ns)  # type: ignore[return-value]
+
+
+@dataclass(frozen=True)
+class PositionFixStream3D:
+    """Synthetic GNSS-like 3D position fixes in W (not real satellite data).
+
+    Attributes:
+        t_ns: (M,) times, integer ns, each on the IMU grid.
+        position: (M, 3) measured position (m).
+    """
+
+    t_ns: IntArray
+    position: FloatArray
+
+    def __post_init__(self) -> None:
+        _check_times(self.t_ns, "PositionFixStream3D")
+        _check_rows(self.position, self.t_ns.size, 3, "PositionFixStream3D.position")
+        _freeze(self.t_ns, self.position)
+
+    def __len__(self) -> int:
+        return int(self.t_ns.size)
+
+
+@dataclass(frozen=True)
+class InitialEstimate3D:
+    """Initial navigation state estimate and its declared uncertainty.
+
+    The attitude error is defined as a small body-frame rotation vector
+    ``dtheta`` with ``q_true = q_est ⊗ Exp(dtheta)``; the same definition the
+    error-state filter will use.
+
+    Attributes:
+        position, velocity: (3,) estimates in W.
+        orientation: (4,) unit quaternion estimate, body -> world.
+        position_std, velocity_std, attitude_std: per-axis 1-sigma of the
+            estimate errors (m, m/s, rad).
+    """
+
+    position: FloatArray
+    velocity: FloatArray
+    orientation: FloatArray
+    position_std: float
+    velocity_std: float
+    attitude_std: float
+
+    def __post_init__(self) -> None:
+        for name in ("position", "velocity"):
+            a = getattr(self, name)
+            if a.shape != (3,) or not np.all(np.isfinite(a)):
+                raise ValueError(f"{name} must be a finite (3,) array")
+        if self.orientation.shape != (4,):
+            raise ValueError("orientation must be a (4,) quaternion")
+        _check_unit_quats(self.orientation, "orientation")
+        for name in ("position_std", "velocity_std", "attitude_std"):
+            if not getattr(self, name) > 0.0:
+                raise ValueError(f"{name} must be > 0")
+        _freeze(self.position, self.velocity, self.orientation)
+
+
+@dataclass(frozen=True)
+class EstimatorInputs3D:
+    """Everything a 3D estimator may see. Contains no ground truth."""
+
+    imu: ImuStream3D
+    fixes: PositionFixStream3D
+    initial: InitialEstimate3D
+
+
+@dataclass(frozen=True)
+class Scenario3D:
+    """A generated 3D run. ``inputs`` go to estimators; the rest is evaluation-only."""
+
+    truth: GroundTruth3D
+    inputs: EstimatorInputs3D
+    all_fixes: PositionFixStream3D
+    fix_available: NDArray[np.bool_]
+    outage_windows_s: tuple[tuple[float, float], ...]
+    seed: int
+
+
+@dataclass(frozen=True)
+class NavHistory3D:
+    """Navigation-state history of a 3D estimator, one row per IMU timestamp.
+
+    Attributes:
+        label: estimator name.
+        t_ns: (N,) timestamps.
+        position, velocity: (N, 3) estimates in W.
+        orientation: (N, 4) unit quaternions, body -> world.
+    """
+
+    label: str
+    t_ns: IntArray
+    position: FloatArray
+    velocity: FloatArray
+    orientation: FloatArray
+
+    def __post_init__(self) -> None:
+        n = self.t_ns.size
+        _check_rows(self.position, n, 3, "position")
+        _check_rows(self.velocity, n, 3, "velocity")
+        _check_rows(self.orientation, n, 4, "orientation")
+        _freeze(self.t_ns, self.position, self.velocity, self.orientation)
