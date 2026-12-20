@@ -681,3 +681,88 @@ involved yet.
 **Limits.** Synthetic, smooth motion; no biases (they would make drift
 worse); 30 seeds; constant gravity; no Earth rotation.
 
+## 3D error-state Kalman filter
+
+**Question.** Does the 3D ESKF (§16 of `estimation_math.md`) estimate
+position, velocity, orientation and IMU biases accurately from IMU + 1 Hz
+position fixes, and is it honest about its uncertainty?
+
+**Commands.**
+
+```bash
+.venv/bin/python -m aerotrace.experiments.run_eskf3d --config configs/sim3d_default.yaml --trials 50
+.venv/bin/python -m aerotrace.experiments.run_eskf3d --config configs/sim3d_bias_outage.yaml --trials 50
+```
+
+**Setup.** Same 3D flight as the simulator preview, 200 Hz IMU (EuRoC-like
+noise), 1 Hz fixes (2 m horizontal, 3 m vertical), realistic initial errors
+(2 m, 0.5 m/s, ~2° per axis, biases unknown). Matched filter. Two
+scenarios on the same 50 seeds:
+
+* **nominal**: no IMU biases, fixes throughout;
+* **biases + outage**: constant accelerometer bias [0.04, −0.03, 0.02] m/s²
+  and gyro bias [0.003, −0.002, 0.0025] rad/s (~0.17°/s), plus a 30 s
+  fix outage at 40–70 s.
+
+Tilt and heading RMSE skip the first 20 s, while the filter converges
+from its initial errors.
+
+### Results (measured, 50 seeds; median [5th, 95th percentile] across seeds)
+
+| Metric | Nominal | Biases + outage |
+|---|---|---|
+| Position RMSE (m) | 2.18 [1.96, 2.73] | 11.8 [5.4, 24.2] (outage dominates) |
+| Velocity RMSE (m/s) | 0.57 [0.48, 0.78] | 1.07 [0.71, 1.79] |
+| Tilt RMSE after 20 s (deg) | 0.33 [0.22, 0.50] | 0.48 [0.30, 0.73] |
+| Heading RMSE after 20 s (deg) | 2.3 [1.4, 4.1] | 3.6 [2.2, 7.1] |
+| Mean NEES, 15 states (honest 15) | 14.0 [9.8, 23.2], mean 15.2 | 17.0 [10.8, 31.4], mean 18.1 |
+| Mean NEES, pos/vel/att (honest 9) | 7.8 [5.9, 11.4] | 8.4 [5.8, 12.2] |
+| 3D position inside 95 % region | 0.967, mean 0.955 | 0.967, mean 0.944 |
+| Mean NIS (honest 3) | 2.94 [2.59, 3.28] | 2.99 [2.59, 3.37] |
+| Error at outage end / filter's own σ (m) | – | 46.5 [14.6, 94.1] / 56.5 |
+| Final accel-bias error (m/s²) | 0.011 | 0.011 (true bias magnitude 0.054) |
+| Final gyro-bias error (deg/s) | 0.010 | 0.012 (true bias magnitude 0.25 deg/s) |
+| IMU-only strapdown, final error (m) | 2606 [613, 5126] | 6606 [3267, 9887] |
+
+### Findings
+
+1. **The ESKF works.** Position stays at about 2 m (the fix noise level),
+   where IMU-only navigation reaches kilometres. The initial ~2–3° tilt
+   error is corrected to about 0.3° within the first minute.
+
+2. **It is honest in the nominal case.** Mean NEES is 15.2 against 15, NIS
+   is 2.94 against 3, and 95 % containment is 0.955. The dashed σ lines in
+   `eskf3d_summary.png` track the actual errors.
+
+3. **Heading is the hardest state, as theory predicts.** Heading error is
+   about 7× the tilt error, and it grows during stretches with little
+   horizontal acceleration (around 20–35 s). That is when heading is
+   weakly observable (§16). The filter knows this: its heading σ rises at
+   the same time.
+
+4. **Biases are learned.** The gyro bias is recovered to about
+   0.01°/s (about 5 % of its size) and the accelerometer bias to about
+   0.01 m/s² (about 20 %) by the end. The accelerometer bias is the
+   slowest, because it separates from tilt only when the attitude changes.
+
+5. **Outages are handled honestly.** Over the 30 s outage, position
+   error grows to a median of 47 m, while the filter's own 3D σ is 57 m.
+   The filter reconverges within a few fixes after the outage.
+
+6. **Mildly overconfident with biases.** In the biases + outage scenario,
+   mean NEES is 18.1, about 20 % above honest, while position containment
+   (0.944) and NIS (2.99) remain on target. The excess comes mostly from
+   the bias and heading states early in the run. A likely contributor is
+   linearization while the biases and heading are still poorly known. This
+   is noted, not tuned away.
+
+**Limits.**
+
+* Synthetic, smooth motion.
+* Matched noise models (the filter knows the true noise levels).
+* Constant biases in the second scenario; the drifting-bias model exists
+  in the simulator but is not exercised here.
+* 50 seeds per scenario.
+* No outliers or gating in 3D yet.
+* Python only.
+

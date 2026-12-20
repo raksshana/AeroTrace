@@ -1,0 +1,63 @@
+# AeroTrace 3D — same as sim3d_default.yaml, plus constant IMU biases and a
+# 30 s position-fix outage. Same seed => identical truth and noise draws.
+# Frames: world = ENU (x east, y north, z up); body = FLU (x forward, y left, z up).
+# Units: SI; angles in rad. Values are development defaults, not tuned to any test.
+
+seed: 20261219
+
+timing:
+  duration_s: 120.0
+  imu_rate_hz: 200.0     # EuRoC IMU rate
+  fix_rate_hz: 1.0       # synthetic GNSS-like position fixes
+
+# Position: the 2D figure-eight plus a slow climb/descent around 10 m altitude.
+trajectory:
+  p0: [0.0, 0.0, 10.0]
+  v0: [0.0, 0.0, 0.0]
+  a0: [0.0, 0.0, 0.0]
+  components:
+    - {axis: x, amplitude_m: 50.0, period_s: 60.0}
+    - {axis: y, amplitude_m: 25.0, period_s: 30.0}
+    - {axis: z, amplitude_m: 5.0, period_s: 40.0}
+
+# Orientation (Z-Y-X Euler profiles; positive pitch = nose DOWN, see docs §14).
+# Prescribed independently of the path, like a multirotor that can point anywhere.
+attitude:
+  roll:  {components: [{amplitude_rad: 0.30, period_s: 20.0}]}                 # ±17°
+  pitch: {components: [{amplitude_rad: 0.15, period_s: 15.0, phase_rad: 0.5}]} # ±8.6°
+  yaw:   {rate_rad_s: 0.05, components: [{amplitude_rad: 0.5, period_s: 60.0}]} # slow turn + sway
+
+# IMU noise: EuRoC ADIS16448 densities from its sensor.yaml, converted to
+# per-sample std at 200 Hz (std = density * sqrt(200)).
+imu:
+  accel_noise_std: 0.028     # m/s^2   (2.0e-3 m/s^2/sqrt(Hz))
+  gyro_noise_std: 0.0024     # rad/s   (1.6968e-4 rad/s/sqrt(Hz))
+  accel_bias: [0.04, -0.03, 0.02]       # m/s^2 (assumption; within the filter prior)
+  gyro_bias: [0.003, -0.002, 0.0025]    # rad/s (~0.17 deg/s; assumption)
+  accel_bias_rw_std: 0.0     # m/s^2/sqrt(s)
+  gyro_bias_rw_std: 0.0      # rad/s/sqrt(s)
+
+position_fix:
+  horizontal_std: 2.0        # m (x, y)
+  vertical_std: 3.0          # m (z); vertical worse than horizontal (assumption)
+
+initial:
+  position_std: 2.0          # m per axis
+  velocity_std: 0.5          # m/s per axis
+  attitude_std: 0.035        # rad per axis (~2°)
+
+outages_s:
+  - [40.0, 70.0]        # fixes at t = 40..69 s removed
+
+# What the 3D error-state filter assumes. Equal to the simulator values
+# above => a "matched" filter (the idealized baseline).
+filter:
+  accel_noise_std: 0.028      # m/s^2 per sample   -> process noise
+  gyro_noise_std: 0.0024      # rad/s per sample   -> process noise
+  accel_bias_rw_std: 0.0      # m/s^2/sqrt(s)
+  gyro_bias_rw_std: 0.0       # rad/s/sqrt(s)
+  accel_bias_initial_std: 0.05    # m/s^2  prior std (initial estimate 0)
+  gyro_bias_initial_std: 0.005    # rad/s  prior std (~0.29 deg/s)
+  horizontal_std: 2.0         # m  -> R
+  vertical_std: 3.0           # m  -> R
+

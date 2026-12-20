@@ -46,3 +46,16 @@ initial:
   attitude_std: 0.035        # rad per axis (~2°)
 
 outages_s: []
+
+# What the 3D error-state filter assumes. Equal to the simulator values
+# above => a "matched" filter (the idealized baseline).
+filter:
+  accel_noise_std: 0.028      # m/s^2 per sample   -> process noise
+  gyro_noise_std: 0.0024      # rad/s per sample   -> process noise
+  accel_bias_rw_std: 0.0      # m/s^2/sqrt(s)
+  gyro_bias_rw_std: 0.0       # rad/s/sqrt(s)
+  accel_bias_initial_std: 0.05    # m/s^2  prior std (initial estimate 0)
+  gyro_bias_initial_std: 0.005    # rad/s  prior std (~0.29 deg/s)
+  horizontal_std: 2.0         # m  -> R
+  vertical_std: 3.0           # m  -> R
+

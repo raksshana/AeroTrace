@@ -700,3 +700,130 @@ Ten deliberately injected bugs were each caught:
 * the gyro sharing the accelerometer's random stream.
 
 The last one first survived and led to a stronger independence test.
+
+## 16. 3D error-state Kalman filter (ESKF)
+
+Code: `estimation/eskf3d.py`; tests: `tests/python/test_eskf3d.py`;
+experiment: `experiments/run_eskf3d.py`.
+
+### Why an error-state filter
+
+Orientation lives on a curved space (rotations), and its dynamics are
+nonlinear. A plain linear Kalman filter on a quaternion would need 4
+numbers for 3 degrees of freedom and a linearization that breaks for large
+angles. The ESKF splits the problem:
+
+* **Nominal state** `x = (p, v, q, b_a, b_g)`. It is propagated with the
+  full nonlinear strapdown equations (§15) using bias-corrected IMU samples
+  `f − b_a` and `ω − b_g`. No approximation is made here.
+* **Error state** `δx = (δp, δv, δθ, δb_a, δb_g)`, 15 numbers, defined by
+
+  ```
+  p_true = p + δp     v_true = v + δv     q_true = q ⊗ Exp(δθ)
+  b_true = b + δb
+  ```
+
+  `δθ` is a small body-frame rotation. Because the error stays small, its
+  dynamics are linear, and an ordinary Kalman filter tracks its covariance
+  P (15×15). Its mean is zero between updates, because every correction is
+  folded back into the nominal state.
+
+### Error dynamics
+
+Linearize the strapdown equations around the nominal state, with
+`f = f_m − b_a`, `ω = ω_m − b_g` and `R = R(q)`:
+
+```
+δp' = δv
+δv' = −R [f]× δθ − R δb_a − R n_a          (a tilt error δθ mis-rotates f: gravity leak)
+δθ' = −[ω]× δθ − δb_g − n_g                (gyro bias rotates the attitude error)
+δb_a' = n_ba        δb_g' = n_bg
+```
+
+### Discrete transition F: derived from the actual step
+
+Instead of approximating `F ≈ I + A dt`, F is obtained by differentiating
+the exact trapezoidal step that the nominal state uses:
+
+```
+Φ        = Exp(ω dt)ᵀ                            attitude error carried through the rotation
+δθ₁      = Φ δθ₀ − Jr(ω dt) dt δb_g              Jr ≈ I − [ω dt]×/2
+δa       = −½(R₀[f₀]× δθ₀ + R₁[f₁]× δθ₁) − ½(R₀ + R₁) δb_a
+δv₁      = δv₀ + δa dt
+δp₁      = δp₀ + δv₀ dt + ½ δa dt²
+```
+
+A test compares F with a numerical Jacobian of the nonlinear step, by
+perturbing each of the 15 error components and propagating. They agree to
+1e-7 at dt = 5 ms. An earlier first-order version disagreed by about 2 %;
+that motivated deriving F from the exact step.
+
+### Process noise
+
+The IMU noise is specified per sample, std σ at the IMU rate. Over one step:
+
+* the velocity error gains variance `σ_a² dt²` per axis;
+* the attitude error gains variance `σ_g² dt²` per axis.
+
+The rotation R drops out because the noise is isotropic. The position terms
+follow the same `B Bᵀ` structure as the 2D filter. Bias random walks add
+`q² dt`.
+
+Averaging two samples (trapezoid) correlates consecutive steps slightly.
+The long-run variance still matches the per-sample model, and the measured
+NEES confirms the filter is consistent (`experiments.md`).
+
+### Position-fix update, injection and reset
+
+```
+y = z − p                      H = [I 0 0 0 0]     S = P_pp + R
+K = P Hᵀ S⁻¹ (linear solve)    δx̂ = K y           P ← (I−KH) P (I−KH)ᵀ + K R Kᵀ   (Joseph)
+inject:  p += δp̂, v += δv̂, q ← q ⊗ Exp(δθ̂), b += δb̂
+reset:   P ← G P Gᵀ,  G = blockdiag(I, I, I − [δθ̂/2]×, I, I)
+```
+
+The reset Jacobian re-expresses the attitude error around the corrected
+orientation. It is a small effect, but a test catches its sign.
+
+### Observability: what position fixes can and cannot reveal
+
+GPS measures only position. Everything else is learned through how errors
+*couple* into position over time:
+
+* **Tilt (roll and pitch)** is observable whenever the vehicle is
+  accelerating, and even at rest. A tilt error mis-removes gravity
+  (`R[f]× δθ` with `f ≈ +g up`), which produces horizontal drift.
+* **Heading (yaw)** is observable only when there is horizontal
+  acceleration. A heading error rotates `f`, and at rest the horizontal
+  part of `f` is zero, so a heading error produces no drift. A test checks
+  that, for a stationary vehicle, the yaw variance and the z gyro-bias
+  variance do not shrink while roll and pitch do.
+* **Biases** are observable through the drift they produce. The
+  accelerometer bias separates from tilt only when the attitude changes.
+
+### Error metrics for banked vehicles
+
+The body-frame components of `δθ` are not "tilt" and "heading" when the
+vehicle is banked: a heading error about world-vertical projects onto the
+body x and y axes, about 29 % of it at 17° roll. An early test fell into
+this trap. The evaluation therefore uses:
+
+* **tilt**: the angle between the true and estimated "up" direction seen
+  from the body;
+* **heading**: the yaw difference.
+
+The filter's predicted 1σ values for them come from projecting `P_θθ`
+onto `u = Rᵀ e_z`:
+
+```
+σ_head² = uᵀ P_θθ u
+σ_tilt² = tr(P_θθ) − uᵀ P_θθ u
+```
+
+### Not included (yet)
+
+* Innovation gating and lockout recovery: the 2D versions carry over
+  directly, with a 3-DOF χ² threshold.
+* Earth rotation and gravity variation.
+* Online time-offset or extrinsic calibration.
+* A C++ port.

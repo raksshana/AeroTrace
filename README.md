@@ -65,6 +65,13 @@ Position-fix outliers, comparing the plain filter with the innovation-gated filt
 .venv/bin/python -m aerotrace.experiments.run_sim3d --config configs/sim3d_default.yaml --trials 30
 ```
 
+3D error-state Kalman filter (IMU + position fixes; nominal, and with IMU biases plus a 30 s outage):
+
+```bash
+.venv/bin/python -m aerotrace.experiments.run_eskf3d --config configs/sim3d_default.yaml --trials 50
+.venv/bin/python -m aerotrace.experiments.run_eskf3d --config configs/sim3d_bias_outage.yaml --trials 50
+```
+
 Gate-lockout study (gated filter vs. lockout recovery and Huber down-weighting, on an outlier-burst stress test and under normal outlier conditions):
 
 ```bash
@@ -77,7 +84,7 @@ Gate-lockout study (gated filter vs. lockout recovery and Huber down-weighting, 
 | --- | --- |
 | `python/aerotrace/simulation/` | Analytic 2D and 3D ground truth; synthetic accelerometer, gyroscope and position fixes; outages, outliers, stress bursts |
 | `python/aerotrace/geometry/` | 3D rotations: quaternions, rotation matrices, axis-angle (conventions in `docs/estimation_math.md` §14) |
-| `python/aerotrace/estimation/` | Dead reckoning, linear Kalman filters (plain, bias-estimating, gated/robust), and 3D strapdown integration, NumPy from first principles |
+| `python/aerotrace/estimation/` | Dead reckoning, linear Kalman filters (plain, bias-estimating, gated/robust), 3D strapdown integration, and a 3D error-state Kalman filter, NumPy from first principles |
 | `python/aerotrace/evaluation/` | RMSE, drift, uncertainty and NEES against ground truth |
 | `python/aerotrace/visualization/` | Matplotlib figures |
 | `include/aerotrace/`, `src/` | C++ estimators, I/O, and the `aerotrace_replay` program |

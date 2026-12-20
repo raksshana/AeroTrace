@@ -218,3 +218,35 @@ class NavHistory3D:
         _check_rows(self.velocity, n, 3, "velocity")
         _check_rows(self.orientation, n, 4, "orientation")
         _freeze(self.t_ns, self.position, self.velocity, self.orientation)
+
+
+@dataclass(frozen=True)
+class EskfHistory3D(NavHistory3D):
+    """History of the 3D error-state filter: nominal state plus diagnostics.
+
+    Attributes (in addition to :class:`NavHistory3D`):
+        accel_bias, gyro_bias: (N, 3) bias estimates (m/s^2, rad/s).
+        P: (N, 15, 15) error-state covariance, order
+            ``[dp, dv, dtheta, db_a, db_g]`` (dtheta in the body frame).
+        updated: (N,) True where a position fix was applied.
+        innovation: (N, 3) ``z - p`` before the update (NaN without a fix).
+        S: (N, 3, 3) innovation covariance (NaN without a fix).
+        nis: (N,) ``y^T S^-1 y``; chi^2 with 3 DOF (mean 3) when honest.
+    """
+
+    accel_bias: FloatArray = None  # type: ignore[assignment]
+    gyro_bias: FloatArray = None  # type: ignore[assignment]
+    P: FloatArray = None  # type: ignore[assignment]
+    updated: NDArray[np.bool_] = None  # type: ignore[assignment]
+    innovation: FloatArray = None  # type: ignore[assignment]
+    S: FloatArray = None  # type: ignore[assignment]
+    nis: FloatArray = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        n = self.t_ns.size
+        _check_rows(self.accel_bias, n, 3, "accel_bias")
+        _check_rows(self.gyro_bias, n, 3, "gyro_bias")
+        if self.P.shape != (n, 15, 15) or self.updated.shape != (n,) or self.nis.shape != (n,):
+            raise ValueError("P / updated / nis have inconsistent shapes")
+        _freeze(self.accel_bias, self.gyro_bias, self.P, self.updated, self.innovation, self.S, self.nis)

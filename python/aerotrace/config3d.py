@@ -124,6 +124,31 @@ class Initial3DConfig:
 
 
 @dataclass(frozen=True)
+class FilterConfig3D:
+    """What the 3D error-state filter *assumes* (kept separate from the
+    simulator's true settings, as in 2D). Equal values = matched filter.
+
+    Attributes:
+        accel_noise_std, gyro_noise_std: per-sample IMU white-noise std
+            (m/s^2, rad/s) -> process noise.
+        accel_bias_rw_std, gyro_bias_rw_std: bias random-walk intensities
+            (m/s^2/sqrt(s), rad/s/sqrt(s)); 0 = constant bias.
+        accel_bias_initial_std, gyro_bias_initial_std: prior std of each
+            bias component (initial bias estimate is 0).
+        horizontal_std, vertical_std: assumed position-fix noise (m) -> R.
+    """
+
+    accel_noise_std: float
+    gyro_noise_std: float
+    horizontal_std: float
+    vertical_std: float
+    accel_bias_rw_std: float = 0.0
+    gyro_bias_rw_std: float = 0.0
+    accel_bias_initial_std: float = 0.05
+    gyro_bias_initial_std: float = 0.005
+
+
+@dataclass(frozen=True)
 class Scenario3DConfig:
     seed: int
     timing: TimingConfig
@@ -170,7 +195,7 @@ def _parse_trajectory(d: Any) -> Trajectory3DConfig:
     )
 
 
-_ROOT = {"seed", "timing", "trajectory", "attitude", "imu", "position_fix", "initial", "outages_s"}
+_ROOT = {"seed", "timing", "trajectory", "attitude", "imu", "position_fix", "initial", "outages_s", "filter"}
 
 
 def config3d_from_dict(d: dict[str, Any]) -> Scenario3DConfig:
@@ -225,3 +250,34 @@ def load_config3d(path: str | Path) -> Scenario3DConfig:
     if not isinstance(raw, dict):
         raise ConfigError(f"{path}: top level must be a mapping")
     return config3d_from_dict(raw)
+
+
+def filter3d_from_dict(d: dict[str, Any]) -> FilterConfig3D:
+    """Build and validate the ``filter`` section of a 3D config."""
+    if "filter" not in _take(d, _ROOT, "<root>"):
+        raise ConfigError("missing required section 'filter'")
+    f = _take(d["filter"], {"accel_noise_std", "gyro_noise_std", "horizontal_std", "vertical_std",
+                            "accel_bias_rw_std", "gyro_bias_rw_std", "accel_bias_initial_std",
+                            "gyro_bias_initial_std"}, "filter")
+    try:
+        return FilterConfig3D(
+            # Strictly positive: they set Q and R, which must keep P / S invertible.
+            accel_noise_std=_positive(f["accel_noise_std"], "filter.accel_noise_std"),
+            gyro_noise_std=_positive(f["gyro_noise_std"], "filter.gyro_noise_std"),
+            horizontal_std=_positive(f["horizontal_std"], "filter.horizontal_std"),
+            vertical_std=_positive(f["vertical_std"], "filter.vertical_std"),
+            accel_bias_rw_std=_nonneg(f.get("accel_bias_rw_std", 0.0), "filter.accel_bias_rw_std"),
+            gyro_bias_rw_std=_nonneg(f.get("gyro_bias_rw_std", 0.0), "filter.gyro_bias_rw_std"),
+            accel_bias_initial_std=_positive(f.get("accel_bias_initial_std", 0.05), "filter.accel_bias_initial_std"),
+            gyro_bias_initial_std=_positive(f.get("gyro_bias_initial_std", 0.005), "filter.gyro_bias_initial_std"),
+        )
+    except KeyError as exc:
+        raise ConfigError(f"missing required key {exc} in 'filter'") from exc
+
+
+def load_filter_config3d(path: str | Path) -> FilterConfig3D:
+    with open(path, encoding="utf-8") as fh:
+        raw = yaml.safe_load(fh)
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path}: top level must be a mapping")
+    return filter3d_from_dict(raw)
