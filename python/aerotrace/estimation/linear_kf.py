@@ -156,6 +156,8 @@ def replay(
     R: FloatArray,
     label: str,
     gate_threshold: float | None = None,
+    recovery_after: int | None = None,
+    huber_k: float | None = None,
 ) -> EstimateHistory:
     """Replay a sensor stream through predict/update and record the history.
 
@@ -172,15 +174,36 @@ def replay(
     ``dt`` is recomputed every step (irregular spacing is handled exactly) and
     the model matrices are cached per distinct ``dt``.
 
-    **Innovation gating** (``gate_threshold`` not None): before applying a fix,
-    compute ``NIS = y^T S^-1 y``. If ``NIS > gate_threshold`` the fix is
-    rejected - treated exactly like a missing fix (no update; the covariance
-    keeps growing) - and flagged in ``rejected``. With ``gate_threshold=None``
-    every available fix is applied, exactly as before.
+    Optional robustness to bad fixes (all off by default = plain filter):
+
+    * **Innovation gating** (``gate_threshold``): before applying a fix,
+      compute ``NIS = y^T S^-1 y``. If ``NIS > gate_threshold`` the fix is
+      rejected - treated exactly like a missing fix (no update; the
+      covariance keeps growing) - and flagged in ``rejected``.
+    * **Lockout recovery** (``recovery_after = N``, needs a gate): count
+      consecutive fixes that fail the gate. When the N-th one in a row fails,
+      assume the *filter* is wrong rather than the fixes: reset the
+      covariance to the start-up covariance ``P0`` (the state is kept) and
+      apply that fix. Flagged in ``recovered``. Outages do not reset the
+      count; any accepted fix does.
+    * **Huber down-weighting** (``huber_k``, no gate): with Mahalanobis
+      distance ``d = sqrt(NIS)``, apply every fix with weight
+      ``w = min(1, huber_k / d)``, i.e. with noise ``R / w``. Ordinary fixes
+      (``d <= huber_k``) are used normally; surprising ones count less, and
+      their pull on the estimate is bounded - but never zero, so a lost
+      filter is always pulled back.
+
+    ``weight`` records 1 (applied), 0 (rejected) or ``w`` per available fix.
     """
     n_steps = imu.t_ns.size
     n = model.state_dim
     check_state(np.asarray(x0), np.asarray(P0), n)
+    if gate_threshold is not None and not gate_threshold > 0.0:
+        raise ValueError("gate_threshold must be > 0 (or None to disable gating)")
+    if recovery_after is not None and (gate_threshold is None or recovery_after < 1):
+        raise ValueError("recovery_after must be >= 1 and requires a gate_threshold")
+    if huber_k is not None and (gate_threshold is not None or not huber_k > 0.0):
+        raise ValueError("huber_k must be > 0 and cannot be combined with a gate")
 
     fix_at = np.full(n_steps, -1, dtype=np.int64)
     if fixes is not None and len(fixes) > 0:
@@ -193,12 +216,14 @@ def replay(
     Ss = np.full((n_steps, MEAS_DIM, MEAS_DIM), np.nan)
     nis = np.full(n_steps, np.nan)
     rejected = np.zeros(n_steps, dtype=bool)
-    if gate_threshold is not None and not gate_threshold > 0.0:
-        raise ValueError("gate_threshold must be > 0 (or None to disable gating)")
+    weight = np.full(n_steps, np.nan)
+    recovered = np.zeros(n_steps, dtype=bool)
 
     x = np.array(x0, dtype=np.float64)
     P = np.array(P0, dtype=np.float64)
+    P_reset = np.array(P0, dtype=np.float64)
     cache: dict[int, tuple[FloatArray, FloatArray, FloatArray]] = {}
+    streak = 0  # consecutive fixes that failed the gate
 
     for k in range(n_steps):
         if k > 0:
@@ -214,17 +239,47 @@ def replay(
             if gate_threshold is not None:
                 y, S, d2 = innovation_stats(x, P, z, R, model.H)
                 if d2 > gate_threshold:
-                    rejected[k] = True
-                    innovations[k], Ss[k], nis[k] = y, S, d2
+                    streak += 1
+                    if recovery_after is not None and streak >= recovery_after:
+                        # The filter keeps disagreeing with every fix: assume it is
+                        # the one that is lost. Back to start-up uncertainty.
+                        P = P_reset.copy()
+                        recovered[k] = True
+                        streak = 0
+                    else:
+                        rejected[k] = True
+                        innovations[k], Ss[k], nis[k], weight[k] = y, S, d2, 0.0
+                        xs[k] = x
+                        Ps[k] = P
+                        continue
+                else:
+                    streak = 0
+                if recovered[k]:
+                    res = update_step(x, P, z, R, model.H)
+                    x, P = res.x, res.P
+                    updated[k] = True
+                    innovations[k], Ss[k], nis[k], weight[k] = y, S, d2, 1.0  # NIS that failed
                     xs[k] = x
                     Ps[k] = P
                     continue
+            if huber_k is not None:
+                y, S, d2 = innovation_stats(x, P, z, R, model.H)
+                d = float(np.sqrt(d2))
+                w = 1.0 if d <= huber_k else huber_k / d
+                res = update_step(x, P, z, R / w, model.H)
+                x, P = res.x, res.P
+                updated[k] = True
+                innovations[k], Ss[k], nis[k], weight[k] = y, S, d2, w  # nominal S
+                xs[k] = x
+                Ps[k] = P
+                continue
             res = update_step(x, P, z, R, model.H)
             x, P = res.x, res.P
             updated[k] = True
             innovations[k] = res.innovation
             Ss[k] = res.S
             nis[k] = float(res.innovation @ np.linalg.solve(res.S, res.innovation))
+            weight[k] = 1.0
 
         xs[k] = x
         Ps[k] = P
@@ -232,4 +287,5 @@ def replay(
     return EstimateHistory(
         label=label, t_ns=imu.t_ns.copy(), x=xs, P=Ps,
         updated=updated, innovation=innovations, S=Ss, nis=nis, rejected=rejected,
+        weight=weight, recovered=recovered,
     )

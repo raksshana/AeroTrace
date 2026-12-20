@@ -479,13 +479,151 @@ of received good fixes that *were* rejected.
    higher outlier rates, but it rests on very few events, so treat it as
    "rare but real", not as a precise rate.
 
-**Possible mitigations (not implemented here):** a lockout detector that
-inflates the covariance, or temporarily stops gating, after N consecutive
-rejections; no gating (or a looser gate) during initial convergence; or
-soft, bounded robust weighting (inflate R for surprising fixes instead of
-discarding them). Comparing these is natural follow-up work, and is the
-baseline the planned learned reliability model would have to beat.
+**Mitigations** are compared in the next section ("Gate lockout:
+recovery vs. Huber down-weighting").
 
 **Limits.** Independent Gaussian outliers only: no bias, no bursts, no
 correlation with motion or environment. A single fixed gate probability
 (0.999). The gate is Python-only; the C++ port does not include it yet.
+
+## Gate lockout: recovery vs. Huber down-weighting
+
+**Question.** Can the gate's rare lockout be removed without losing its
+outlier protection?
+
+**Command.**
+
+```bash
+.venv/bin/python -m aerotrace.experiments.lockout_study --trials 200
+```
+
+**Remedies compared** (math in `estimation_math.md` §13):
+
+* **Gated KF + recovery (N)**: hard gate; after N consecutive fixes fail
+  it, reset P to the start-up covariance P0 and apply the fix. N = 3, 5, 10.
+* **Huber KF**: no gate; every fix applied with weight
+  `w = min(1, k / sqrt(NIS))`, k = 2.45 (`huber_prob` 0.95).
+
+Two remedies discussed earlier were deliberately not built. "Inflate P a
+little on every rejection" is a gentler version of recovery (same idea,
+another dial). "No gating during start-up" only covers early lockouts.
+
+**What lockout actually is (measured, not assumed).** Inspecting the two
+lockout runs from the outlier sweep fix by fix showed that a single bad
+fix was not the cause. Two or more outliers were accepted close together
+early in the run (gate NIS 8.6–11.5, just under 13.8). That left a
+velocity error of about 1 m/s with a confident velocity covariance
+(σ_v ≈ 0.2 m/s). The position error then grew about 1.1–1.3 m/s, faster
+than the gate widened. Consistent with this, a single injected outlier of
+8–25 m never caused lockout (0 of 1,600 tries), while bursts did.
+
+**Stress test.** `configs/default.yaml` (no outage). In each of 200 seeds,
+the same offset vector of 8 m (random direction, own RNG stream) is added
+to 5, or to 10, consecutive fixes starting at t = 5 s. Bursts imitate
+persistent multipath. Magnitude, start and length are assumptions; the
+same burst at t = 20 s caused no lockouts in a probe of 100 seeds, so the
+test targets the early, velocity-uncertain phase. *Locked out* = final
+error > 10 m. *Recovered* = error stays < 5 m for the rest of the run.
+
+**Normal conditions.** The independent-outlier sweep from the previous
+section (`synthetic_outage.yaml`, 30 s outage), all six filters, same
+seeds.
+
+### Results (measured, 200 seeds per case)
+
+Stress test, burst of 5 (RMSE median / 95th percentile / max, m):
+
+| Filter | Locked out | Recovery time med / p95 (s) | RMSE med / p95 / max | Resets per run |
+|---|---|---|---|---|
+| Plain KF | 0 % | 3 / 5 | 2.07 / 2.45 / 2.7 | – |
+| Gated KF | **34.5 %** | 5 / 10 (recovered runs) | 2.52 / **85.1** / 100.7 | – |
+| Recovery N=3 | 0 % | 5 / 8 | 2.35 / 3.00 / 3.5 | 0.56 |
+| Recovery N=5 | 0 % | 7 / 11 | 2.50 / 3.75 / 4.7 | 0.41 |
+| Recovery N=10 | 3.5 % | 7 / 25 | 2.52 / 14.6 / 21.4 | 0.92 |
+| Huber KF | 0 % | 4 / 7 | 2.15 / 2.61 / 2.9 | – |
+
+Stress test, burst of 10 (longer than N = 3 and 5, so the reset fires on
+outliers):
+
+| Filter | Locked out | Recovery time med / p95 (s) | RMSE med / p95 / max |
+|---|---|---|---|
+| Plain KF | 0 % | 5 / 7 | 3.13 / 3.52 / 3.8 |
+| Gated KF | **79.0 %** | 9 / 21 (recovered runs) | 47.8 / 60.4 / 71.0 |
+| Recovery N=3 | 0 % | 5 / 8 | 3.22 / 3.77 / 4.1 |
+| Recovery N=5 | 0 % | 7 / 11 | 3.67 / 4.47 / 4.8 |
+| Recovery N=10 | 0 % | 13 / 20 | 4.95 / 6.28 / 9.2 |
+| Huber KF | 0 % | 7 / 9 | 3.28 / 3.83 / 4.4 |
+
+Normal conditions, σ_o = 20 m (median RMSE m / 95th-pct RMSE m / max RMSE m
+/ mean NEES / mean weight given to outliers):
+
+| Filter | p = 0.05 | p = 0.1 | p = 0.2 |
+|---|---|---|---|
+| Plain KF | 2.46 / 4.66 / 5.9 / 15.8 / 1 | 3.54 / 5.93 / 7.9 / 27.8 / 1 | 4.92 / 8.36 / 10.2 / 51.3 / 1 |
+| Gated KF | 1.23 / 1.89 / 2.6 / 4.23 / 0.10 | 1.27 / 1.89 / 2.8 / 4.24 / 0.08 | 1.39 / 2.06 / **50.5** / 4.69 / 0.08 |
+| Recovery N=3 | 1.23 / 1.89 / 2.6 / 4.23 / 0.10 | 1.30 / 2.91 / 8.3 / 4.98 / 0.09 | 1.67 / **6.38** / 12.7 / **8.30** / 0.11 |
+| Recovery N=5 | 1.23 / 1.89 / 2.6 / 4.23 / 0.10 | 1.27 / 1.89 / 2.8 / 4.24 / 0.08 | 1.40 / 2.24 / **4.8** / 4.60 / 0.08 |
+| Recovery N=10 | 1.23 / 1.89 / 2.6 / 4.23 / 0.10 | 1.27 / 1.89 / 2.8 / 4.24 / 0.08 | 1.39 / 2.06 / 6.8 / 4.49 / 0.08 |
+| Huber KF | 1.33 / 1.99 / 2.6 / 4.59 / 0.31 | 1.49 / 2.27 / 3.1 / 5.21 / 0.30 | 1.81 / 2.88 / 4.2 / 6.74 / 0.30 |
+
+Normal conditions, σ_o = 8 m, p = 0.2 (same columns): Gated 1.49 / 2.32 /
+**91.6** / 5.50 / 0.38; Recovery N=3 1.58 / 2.77 / 6.2 / 5.77 / 0.40;
+Recovery N=5 1.49 / 2.32 / 4.7 / 5.31 / 0.39; Recovery N=10 1.49 / 2.32 /
+9.2 / 5.34 / 0.38; Huber 1.64 / 2.49 / 3.3 / 6.04 / 0.61. With no outliers
+(p = 0), every filter scores median RMSE 1.17–1.18 m and NEES 4.04–4.07.
+Full tables: `results/lockout_study/*.json`.
+
+### Findings
+
+1. **Both remedies remove lockout on the stress test.** The plain gate
+   locked out in 34.5 % (5-fix burst) and 79 % (10-fix burst) of runs;
+   recovery with N = 3 or 5, and Huber, in 0 %. N = 10 waits too long:
+   3.5 % still locked out on the short burst, and on the long burst it
+   recovers slowest (median 13 s).
+
+2. **Huber wins the stress test.** It recovers fastest and comes
+   closest to the plain filter (median 2.15 against 2.07 m), because good
+   fixes keep pulling it back from the first second.
+
+3. **Huber pays for that in normal conditions.** It never ignores an
+   outlier: a 20 m outlier gets about 30 % weight (8 m: about 60 %)
+   against about 8 % for the gate. Its median RMSE at σ_o = 20 m,
+   p = 0.2 is 1.81 m against 1.39–1.40 m, and its NEES is 6.7 against 4.6
+   (it becomes overconfident). On the other hand, it has the smallest
+   worst case of any filter in normal conditions (max RMSE 4.2 m and
+   3.3 m).
+
+4. **N = 3 is trigger-happy.** At p = 0.2, three outliers in a row happen
+   by chance (0.2³ = 0.8 % per window, about 0.8 resets per run at
+   σ_o = 20 m). The reset then fires on an outlier, which makes the
+   95th-percentile RMSE three times worse than the plain gate (6.38 against
+   2.06 m) and NEES 8.3.
+
+5. **N = 5 is the best balance measured.** On the stress test it escapes
+   every lockout. In normal conditions it is identical to the plain gate
+   whenever the gate does not lock out (resets: 0–0.04 per run), and it
+   removes both real lockouts from the outlier sweep (worst-case RMSE
+   50.5 → 4.8 m and 91.6 → 4.7 m). The cost is slower escape than Huber
+   (median 7 s against 4 s).
+
+**Verdict.** On this simulator, **gated KF + recovery with N = 5** keeps
+the gate's full outlier protection and removes lockout. **Huber** is the
+more robust choice if worst-case behaviour matters more than typical
+accuracy, or if outliers come in bursts much longer than N. Neither
+dominates on every measure.
+
+**Limits.**
+
+* N = 5 was chosen from three values on this simulator, so it is tuned to
+  these assumptions. Real outlier statistics (rate, size, burst length)
+  could move the best N.
+* A single Huber threshold (k = 2.45) and one-pass reweighting were
+  tested.
+* The bursts are synthetic (one constant offset, 8 m, at t = 5 s). Lockout
+  depends on timing: the same burst at t = 20 s caused none in a probe.
+* *Locked out* (> 10 m at the end) and *recovered* (< 5 m to the end) are
+  chosen thresholds.
+* Stress-test NEES exceeds 4 for every filter, including the plain one,
+  because the burst itself is a bias no filter models.
+* All of this is Python-only; the C++ port does not include gating yet.
+

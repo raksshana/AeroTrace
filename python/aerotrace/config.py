@@ -158,6 +158,13 @@ class FilterConfig:
             NIS exceeds the chi^2_2 quantile at this probability, i.e. an
             honest filter wrongly rejects a fraction (1 - prob) of good fixes.
             Default 0.999 (threshold 13.8).
+        gate_recovery_after: gated filter with lockout recovery only. After
+            this many consecutive fixes fail the gate, the covariance is reset
+            to its start-up value and the fix is applied. Default 5.
+        huber_prob: Huber filter only. Fixes with NIS below the chi^2_2
+            quantile at this probability get full weight; beyond it, weight
+            ``k / sqrt(NIS)`` with ``k = sqrt(quantile)``. Default 0.95
+            (k = 2.45), so ~5 % of good fixes are mildly down-weighted.
         bias_initial_std: bias-estimating filter only. Prior std of each
             accelerometer-bias component (m/s^2); the initial bias estimate
             is 0 because the bias is unknown at start-up.
@@ -172,6 +179,8 @@ class FilterConfig:
     bias_initial_std: float = 0.05
     bias_rw_std: float = 0.0
     innovation_gate_prob: float = 0.999
+    gate_recovery_after: int = 5
+    huber_prob: float = 0.95
 
 
 @dataclass(frozen=True)
@@ -249,11 +258,17 @@ def _parse_outages(raw: Any, duration_s: float) -> tuple[tuple[float, float], ..
 _ROOT_KEYS = {"seed", "timing", "trajectory", "imu", "position_fix", "initial", "outages_s", "filter"}
 
 
-def _gate_prob(value: Any) -> float:
+def _gate_prob(value: Any, name: str = "innovation_gate_prob") -> float:
     v = float(value)
     if not 0.0 < v < 1.0:
-        raise ConfigError(f"'filter.innovation_gate_prob' must be in (0, 1), got {value}")
+        raise ConfigError(f"'filter.{name}' must be in (0, 1), got {value}")
     return v
+
+
+def _count(value: Any, name: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ConfigError(f"'{name}' must be an integer >= 1, got {value!r}")
+    return value
 
 
 def filter_config_from_dict(d: dict[str, Any]) -> FilterConfig:
@@ -263,7 +278,7 @@ def filter_config_from_dict(d: dict[str, Any]) -> FilterConfig:
     f = _take(
         d["filter"],
         {"accel_noise_std", "position_noise_std", "model_accel_std", "bias_initial_std",
-         "bias_rw_std", "innovation_gate_prob"},
+         "bias_rw_std", "innovation_gate_prob", "gate_recovery_after", "huber_prob"},
         "filter",
     )
     try:
@@ -276,6 +291,8 @@ def filter_config_from_dict(d: dict[str, Any]) -> FilterConfig:
             bias_initial_std=_positive(f.get("bias_initial_std", 0.05), "filter.bias_initial_std"),
             bias_rw_std=_nonneg(f.get("bias_rw_std", 0.0), "filter.bias_rw_std"),
             innovation_gate_prob=_gate_prob(f.get("innovation_gate_prob", 0.999)),
+            gate_recovery_after=_count(f.get("gate_recovery_after", 5), "filter.gate_recovery_after"),
+            huber_prob=_gate_prob(f.get("huber_prob", 0.95), "huber_prob"),
         )
     except KeyError as exc:
         raise ConfigError(f"missing required key {exc} in 'filter'") from exc

@@ -15,7 +15,9 @@ from aerotrace.estimation.kalman_2d import (
     process_noise,
     run_filter,
     run_gated_kalman_filter,
+    run_huber_kalman_filter,
     run_kalman_filter,
+    run_recovery_kalman_filter,
     transition_matrices,
     update,
 )
@@ -30,7 +32,9 @@ __all__ = [
     "run_dead_reckoning",
     "run_filter",
     "run_gated_kalman_filter",
+    "run_huber_kalman_filter",
     "run_kalman_filter",
+    "run_recovery_kalman_filter",
     "transition_matrices",
     "update",
 ]

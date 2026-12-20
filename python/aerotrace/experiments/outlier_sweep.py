@@ -35,6 +35,8 @@ import json
 import sys
 from pathlib import Path
 
+from collections.abc import Callable
+
 import numpy as np
 
 from aerotrace.config import FilterConfig, ScenarioConfig, load_config, load_filter_config
@@ -43,8 +45,11 @@ from aerotrace.estimation.linear_kf import chi2_2dof_quantile
 from aerotrace.evaluation import CHI2_2DOF_95, nees, position_errors, position_nees
 from aerotrace.experiments.run_2d import REPO_ROOT, _provenance, _summary
 from aerotrace.simulation import build_scenario, outage_mask
+from aerotrace.types import EstimateHistory, EstimatorInputs
 
 FILTERS = ("Plain KF", "Gated KF")
+FilterFn = Callable[[EstimatorInputs, FilterConfig], EstimateHistory]
+DEFAULT_FILTERS: dict[str, FilterFn] = {"Plain KF": run_kalman_filter, "Gated KF": run_gated_kalman_filter}
 
 
 def _scenario(cfg: ScenarioConfig, seed: int, prob: float, outlier_std: float):
@@ -60,18 +65,24 @@ def run_outlier_sweep(
     probs: list[float],
     outlier_std: float,
     trials: int,
+    filters: dict[str, FilterFn] | None = None,
 ) -> dict:
+    """Run every filter on the same seeds at every outlier probability.
+
+    ``filters`` maps display name -> estimator (default: plain and gated KF).
+    """
+    filters = DEFAULT_FILTERS if filters is None else filters
     windows = scenario_cfg.outages_s
     levels = []
     for prob in probs:
-        rows = {f: [] for f in FILTERS}
+        rows: dict[str, list[dict]] = {f: [] for f in filters}
         for i in range(trials):
             s = _scenario(scenario_cfg, scenario_cfg.seed + i, prob, outlier_std)
             in_out = outage_mask(s.truth.t_ns, windows)
             # Outlier flags of the fixes the filter actually receives.
             is_out = s.fix_is_outlier[s.fix_available]
             fix_rows = np.searchsorted(s.truth.t_ns, s.inputs.fixes.t_ns)
-            for name, fn in (("Plain KF", run_kalman_filter), ("Gated KF", run_gated_kalman_filter)):
+            for name, fn in filters.items():
                 h = fn(s.inputs, filter_cfg)
                 e = position_errors(s.truth, h)
                 ne = nees(s.truth, h)
@@ -93,6 +104,10 @@ def run_outlier_sweep(
                     "outliers_applied": int((applied & is_out).sum()),
                     "good_fixes_rejected": int((~applied & ~is_out).sum()),
                     "n_good_received": int((~is_out).sum()),
+                    # Weight per received fix: 1 applied, 0 rejected, (0, 1) soft.
+                    "n_weight_out_sum": float(h.weight[fix_rows][is_out].sum()),
+                    "n_weight_good_sum": float(h.weight[fix_rows][~is_out].sum()),
+                    "n_recoveries": int(h.recovered.sum()),
                 }
                 if windows:
                     k_in = np.flatnonzero(outage_mask(s.truth.t_ns, [windows[0]]))
@@ -107,7 +122,7 @@ def run_outlier_sweep(
                 rows[name].append(row)
 
         level = {"outlier_prob": prob, "outlier_std_m": outlier_std, "estimators": {}}
-        for name in FILTERS:
+        for name in filters:
             r = rows[name]
             keys = [k for k in r[0] if not k.startswith(("n_", "outliers_", "good_"))]
             stats = {k: _summary([x[k] for x in r]) for k in keys}
@@ -117,6 +132,12 @@ def run_outlier_sweep(
             stats["detection_rate"] = (
                 1.0 - sum(x["outliers_applied"] for x in r) / n_out if n_out else float("nan"))
             stats["false_rejection_rate"] = sum(x["good_fixes_rejected"] for x in r) / n_good
+            # Average trust given to outliers / good fixes (1 = full, 0 = ignored).
+            # For hard-gated filters, 1 - detection_rate equals the outlier value.
+            stats["mean_weight_outliers"] = (
+                sum(x["n_weight_out_sum"] for x in r) / n_out if n_out else float("nan"))
+            stats["mean_weight_good"] = sum(x["n_weight_good_sum"] for x in r) / n_good
+            stats["recoveries_per_run"] = sum(x["n_recoveries"] for x in r) / len(r)
             level["estimators"][name] = stats
         levels.append(level)
 
@@ -156,7 +177,7 @@ def format_sweep(result: dict) -> str:
         f"gate {result['gate_prob']} (NIS > {result['gate_threshold']:.2f}) (synthetic data)",
         "mean ± std across seeds; NEES honest = 4, NIS honest = 2",
     ]
-    for name in FILTERS:
+    for name in result["levels"][0]["estimators"]:
         lines += ["", name,
                   f"{'p':>6}{'RMSE m':>14}{'max err m':>14}{'mean NEES':>14}{'in95%':>8}"
                   f"{'NIS good':>10}{'detected':>10}{'false rej':>11}{'1st good fix after outage':>27}"]

@@ -242,6 +242,13 @@ class EstimateHistory:
             no ground truth: ~chi^2_2 (mean 2) for an honest filter. Optional.
         rejected: (N,) bool, True where an available fix was rejected by an
             innovation gate (and therefore not applied). Optional.
+        weight: (N,) weight given to the fix at each step where one was
+            available: 1 = applied with its nominal noise R, 0 = rejected,
+            in between = applied with inflated noise R / weight (soft
+            down-weighting). NaN where no fix was available. Optional.
+        recovered: (N,) bool, True where gate-lockout recovery fired (the
+            covariance was reset and the fix applied despite failing the
+            gate). Optional.
     """
 
     label: str
@@ -253,6 +260,8 @@ class EstimateHistory:
     S: FloatArray
     nis: FloatArray | None = None
     rejected: NDArray[np.bool_] | None = None
+    weight: FloatArray | None = None
+    recovered: NDArray[np.bool_] | None = None
 
     def __post_init__(self) -> None:
         n = self.t_ns.size
@@ -264,7 +273,7 @@ class EstimateHistory:
         if self.updated.shape != (n,) or self.innovation.shape != (n, 2) or self.S.shape != (n, 2, 2):
             raise ValueError("updated/innovation/S have inconsistent shapes")
         _freeze(self.t_ns, self.x, self.P, self.updated, self.innovation, self.S)
-        for name in ("nis", "rejected"):
+        for name in ("nis", "rejected", "weight", "recovered"):
             arr = getattr(self, name)
             if arr is not None:
                 if arr.shape != (n,):

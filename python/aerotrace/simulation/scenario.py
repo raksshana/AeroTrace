@@ -10,6 +10,7 @@ into independent child streams, one per noise source, in a **fixed order**:
     2: initial-estimate error
     3: accelerometer-bias random walk
     4: position-fix outliers
+    5: stress-test perturbations (see ``stress.py``; unused by build_scenario)
 
 ``SeedSequence.spawn`` produces statistically independent streams, so e.g.
 changing the accelerometer noise level does not change the position-fix noise
@@ -34,7 +35,7 @@ from aerotrace.simulation.sensors import (
 from aerotrace.simulation.trajectory import AnalyticTrajectory, make_time_grid
 from aerotrace.types import EstimatorInputs, Scenario
 
-_STREAM_ORDER = ("imu", "position_fix", "initial", "bias_walk", "outliers")
+_STREAM_ORDER = ("imu", "position_fix", "initial", "bias_walk", "outliers", "stress")
 
 
 def make_rngs(seed: int) -> dict[str, np.random.Generator]:

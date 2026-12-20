@@ -434,8 +434,79 @@ such a bug is caught.
 
 ### Known failure mode: lockout
 
-Hard gating has a weakness. If an outlier slips through, which happens
-when it is small enough to fall inside the gate or when P is large early
-on, the estimate is pulled off. Good fixes then disagree with the corrupted
-prediction, are rejected, and the filter may never re-converge. Measured
-frequency and mitigations are in `experiments.md`.
+Hard gating has a weakness. If outliers slip through, which happens when
+they are small enough to fall inside the gate or when P is large early on,
+the estimate is pulled off. Good fixes then disagree with the corrupted
+prediction, are rejected, and the filter may never re-converge.
+
+The measured mechanism (§13) is usually a **velocity** error: two or more
+accepted outliers early in a run, while the velocity estimate is still
+uncertain, leave a velocity error of about 1 m/s that the filter is
+confident about. The position error then grows about 1 m per second,
+faster than `sqrt(S)` grows, so the gate never catches up. Remedies are in
+§13; measured results are in `experiments.md`.
+
+## 13. Lockout remedies: recovery and Huber down-weighting
+
+Code: `recovery_after` and `huber_k` options of `linear_kf.replay`;
+`kalman_2d.py` (`run_recovery_kalman_filter`, `run_huber_kalman_filter`).
+
+### Remedy A: recovery after N consecutive rejections
+
+Keep the hard gate, but count consecutive fixes that fail it. When the
+N-th one in a row fails:
+
+```
+P ← P0           (the start-up covariance; the state x is kept)
+apply the fix with the ordinary update
+```
+
+Reasoning: one surprising fix is probably bad. N in a row, under a gate
+that wrongly rejects only 0.1 % of good fixes, means either a burst of N
+outliers or a filter that has drifted away from the truth. Resetting P to
+the start-up uncertainty makes the filter as open-minded as it was at
+t = 0, so the fix, and the ones after it, can pull it back. Any accepted
+fix resets the count; outages do not.
+
+Cost: if the burst of bad fixes is longer than N, the reset fires *on an
+outlier* and the filter jumps toward it. It then accepts the rest of the
+burst (they agree with each other), and when good fixes return they fail
+the gate, and N of them later the reset fires again, this time on good
+data. So the filter recovers, but late. N trades recovery speed against
+resistance to long bursts.
+
+### Remedy B: Huber down-weighting
+
+Remove the hard gate. With `d = sqrt(NIS)` (the Mahalanobis distance of
+the innovation), give every fix a weight
+
+```
+w = 1           if d ≤ k
+w = k / d       if d > k             k = sqrt(χ²₂ quantile at huber_prob)
+```
+
+and apply it with inflated noise `R / w`. With `huber_prob = 0.95`,
+`k = 2.45`: about 5 % of good fixes are slightly down-weighted.
+
+Why this is Huber's estimator. In robust statistics, Huber's loss is
+quadratic for small residuals and linear for large ones. Its gradient,
+the "influence" of one residual, therefore grows with the residual up to
+`k` and then stays constant. Reweighting the measurement by `k / d` is the
+same thing written as a Kalman update: for a large innovation the
+correction is approximately `(P Hᵀ R⁻¹)(k / d) y`, and since `|y| / d`
+is about `sqrt(S)`, the size of the correction stops growing with the size
+of the outlier. A test checks this: a 5000 m outlier moves the Huber
+estimate no more than a 500 m one, while the plain filter moves 10× more.
+
+Consequences:
+
+* **No lockout.** The weight is never 0, so good fixes always pull a lost
+  filter back, a little at a time.
+* **Outliers leak in.** A 20 m outlier still gets weight ≈ 0.2–0.3 instead
+  of 0, so in ordinary conditions Huber is less accurate than the hard gate.
+* This is a one-pass reweighting from the prior innovation. Iterated
+  versions (re-solve, recompute weights, repeat) exist; they are not
+  implemented here.
+
+Both remedies use only quantities the filter has in flight (NIS, P0, a
+count). Neither sees ground truth or outlier labels.

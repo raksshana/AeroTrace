@@ -55,7 +55,8 @@ from aerotrace.types import (
 __all__ = [
     "H", "MEAS_DIM", "STATE_DIM", "ConstantVelocityModel", "UpdateResult",
     "measurement_noise", "predict", "process_noise", "run_filter",
-    "run_gated_kalman_filter", "run_kalman_filter", "transition_matrices", "update",
+    "run_gated_kalman_filter", "run_huber_kalman_filter", "run_kalman_filter",
+    "run_recovery_kalman_filter", "transition_matrices", "update",
 ]
 
 STATE_DIM = 4
@@ -174,6 +175,8 @@ def run_filter(
     params: FilterConfig,
     label: str,
     gate_threshold: float | None = None,
+    recovery_after: int | None = None,
+    huber_k: float | None = None,
 ) -> EstimateHistory:
     """Replay a sensor stream through the [p, v] filter (see ``linear_kf.replay``).
 
@@ -183,7 +186,7 @@ def run_filter(
     return replay(
         imu, fixes, initial.x0, initial.P0,
         ConstantVelocityModel(accel_std), measurement_noise(params.position_noise_std), label,
-        gate_threshold=gate_threshold,
+        gate_threshold=gate_threshold, recovery_after=recovery_after, huber_k=huber_k,
     )
 
 
@@ -212,4 +215,38 @@ def run_gated_kalman_filter(inputs: EstimatorInputs, params: FilterConfig) -> Es
     return run_filter(
         inputs.imu, inputs.fixes, inputs.initial, params, label="Gated KF",
         gate_threshold=chi2_2dof_quantile(params.innovation_gate_prob),
+    )
+
+
+def run_recovery_kalman_filter(
+    inputs: EstimatorInputs, params: FilterConfig, recovery_after: int | None = None
+) -> EstimateHistory:
+    """Gated filter plus lockout recovery ("reject, but notice when you are lost").
+
+    Same gate as :func:`run_gated_kalman_filter`. When ``recovery_after``
+    (default ``params.gate_recovery_after``) consecutive fixes fail the gate,
+    the covariance is reset to the start-up covariance ``P0`` and that fix is
+    applied. Rationale: one surprising fix is probably bad; N in a row more
+    likely mean the *estimate* has drifted away, which is how gate lockout
+    starts. No ground truth or outlier labels are used.
+    """
+    n = params.gate_recovery_after if recovery_after is None else recovery_after
+    return run_filter(
+        inputs.imu, inputs.fixes, inputs.initial, params, label=f"Gated KF + recovery (N={n})",
+        gate_threshold=chi2_2dof_quantile(params.innovation_gate_prob), recovery_after=n,
+    )
+
+
+def run_huber_kalman_filter(inputs: EstimatorInputs, params: FilterConfig) -> EstimateHistory:
+    """Soft down-weighting instead of a hard gate ("trust surprising fixes less").
+
+    Each fix is applied with weight ``w = min(1, k / sqrt(NIS))``, i.e. with
+    noise ``R / w``, where ``k = sqrt(chi^2_2 quantile at params.huber_prob)``.
+    This is the Kalman form of Huber's robust estimator: the pull of any one
+    fix on the estimate is bounded, but never zero, so the filter cannot lock
+    itself out. The price is that outliers still leak in a little.
+    """
+    return run_filter(
+        inputs.imu, inputs.fixes, inputs.initial, params, label="Huber KF",
+        huber_k=float(np.sqrt(chi2_2dof_quantile(params.huber_prob))),
     )

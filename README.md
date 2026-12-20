@@ -59,11 +59,17 @@ Position-fix outliers, comparing the plain filter with the innovation-gated filt
 .venv/bin/python -m aerotrace.experiments.outlier_sweep --config configs/synthetic_outage.yaml --outlier-std 20 --trials 200
 ```
 
+Gate-lockout study (gated filter vs. lockout recovery and Huber down-weighting, on an outlier-burst stress test and under normal outlier conditions):
+
+```bash
+.venv/bin/python -m aerotrace.experiments.lockout_study --trials 200
+```
+
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `python/aerotrace/simulation/` | Analytic ground truth, synthetic accelerometer and position fixes, outages |
+| `python/aerotrace/simulation/` | Analytic ground truth, synthetic accelerometer and position fixes, outages, outliers, stress bursts |
 | `python/aerotrace/estimation/` | Dead reckoning, linear Kalman filter, and bias-estimating Kalman filter, NumPy from first principles |
 | `python/aerotrace/evaluation/` | RMSE, drift, uncertainty and NEES against ground truth |
 | `python/aerotrace/visualization/` | Matplotlib figures |
