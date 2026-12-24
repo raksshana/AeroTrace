@@ -144,8 +144,12 @@ class FilterConfig3D:
             NIS exceeds the chi^2_3 quantile at this probability (0.999 ->
             16.27), so an honest filter wrongly rejects 0.1 % of good fixes.
         gate_recovery_after: recovery variant only. After this many
-            consecutive gate failures, the position/velocity uncertainty is
-            reset to its start-up value and the fix is applied.
+            consecutive gate failures the filter assumes it has drifted and,
+            in the default "suspend" mode, stops gating until a fix passes
+            the gate again.
+        huber_prob: Huber variant only. Fixes with NIS below the chi^2_3
+            quantile at this probability (0.95 -> 7.81, k = 2.80) get full
+            weight; beyond it the weight is ``k / sqrt(NIS)`` (noise ``R / w``).
     """
 
     accel_noise_std: float
@@ -158,6 +162,7 @@ class FilterConfig3D:
     gyro_bias_initial_std: float = 0.005
     innovation_gate_prob: float = 0.999
     gate_recovery_after: int = 5
+    huber_prob: float = 0.95
 
 
 @dataclass(frozen=True)
@@ -275,7 +280,8 @@ def filter3d_from_dict(d: dict[str, Any]) -> FilterConfig3D:
         raise ConfigError("missing required section 'filter'")
     f = _take(d["filter"], {"accel_noise_std", "gyro_noise_std", "horizontal_std", "vertical_std",
                             "accel_bias_rw_std", "gyro_bias_rw_std", "accel_bias_initial_std",
-                            "gyro_bias_initial_std", "innovation_gate_prob", "gate_recovery_after"}, "filter")
+                            "gyro_bias_initial_std", "innovation_gate_prob", "gate_recovery_after",
+                            "huber_prob"}, "filter")
     try:
         return FilterConfig3D(
             # Strictly positive: they set Q and R, which must keep P / S invertible.
@@ -289,6 +295,7 @@ def filter3d_from_dict(d: dict[str, Any]) -> FilterConfig3D:
             gyro_bias_initial_std=_positive(f.get("gyro_bias_initial_std", 0.005), "filter.gyro_bias_initial_std"),
             innovation_gate_prob=_gate_prob(f.get("innovation_gate_prob", 0.999)),
             gate_recovery_after=_count(f.get("gate_recovery_after", 5), "filter.gate_recovery_after"),
+            huber_prob=_gate_prob(f.get("huber_prob", 0.95), "huber_prob"),
         )
     except KeyError as exc:
         raise ConfigError(f"missing required key {exc} in 'filter'") from exc

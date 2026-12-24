@@ -830,8 +830,8 @@ onto `u = Rᵀ e_z`:
 
 ## 17. 3D gating and lockout recovery
 
-Code: `gate`, `recovery_after` and `recovery_mode` options of
-`eskf3d.run_eskf`; `linear_kf.chi2_3dof_quantile`; tests:
+Code: `gate`, `recovery_after`, `recovery_mode` and `huber_k` options of
+`eskf3d.run_eskf` (`run_huber_eskf`); `linear_kf.chi2_3dof_quantile`; tests:
 `tests/python/test_eskf3d_robust.py`.
 
 ### The gate in 3D
@@ -883,3 +883,24 @@ suspension are applied, as in the plain filter.
 
 A test replays the stated decision rule on the recorded NIS values and
 checks that every accept, reject and suspend decision matches.
+
+### Huber weighting in 3D
+
+Same rule as in 2D (§13): with `d = √NIS` of the fix and
+`k = √χ²₃(huber_prob)` (2.80 at 0.95), the fix is applied with weight
+
+```
+w = min(1, k / d),   i.e. with noise  R / w
+```
+
+so its pull on the state is capped: for a large innovation, `R / w`
+dominates `S`, the gain falls like `1/d` while the innovation grows like
+`d`, and the correction levels off near what a `k`-sigma innovation would
+give, however wrong the fix is. Nothing is rejected, so there is no streak and
+nothing to lock out. The recorded NIS and `S` use the nominal `R`.
+
+The weakness is in the covariance. Down-weighting treats the fix as an
+honest measurement that is merely noisier. An outlier is not noisier, it is
+*biased*, so the remaining pull is a systematic error that P is never told
+about, while P still shrinks after the update. With frequent outliers the
+filter therefore becomes overconfident (measured in `experiments.md`).

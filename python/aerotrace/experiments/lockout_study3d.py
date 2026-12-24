@@ -10,7 +10,9 @@ Same design as the 2D ``lockout_study``:
    30 s outage).
 
 Filters (same seeds, same data): plain ESKF; gated ESKF (chi^2_3 gate at
-0.999 -> 16.27); gated + recovery in "suspend" mode for N = 3, 5, 10; and,
+0.999 -> 16.27); gated + recovery in "suspend" mode for N = 3, 5, 10; Huber
+ESKF (no gate; fixes beyond k = sqrt(chi^2_3(0.95)) = 2.80 sigma are
+down-weighted by k / sqrt(NIS)); and,
 in the stress test only, gated + recovery that resets the full covariance
 (the 2D-style reset, kept to document why it was not adopted in 3D).
 
@@ -39,6 +41,7 @@ import numpy as np
 
 from aerotrace.config3d import FilterConfig3D, Scenario3DConfig, load_config3d, load_filter_config3d
 from aerotrace.estimation.eskf3d import run_eskf
+from aerotrace.estimation.linear_kf import chi2_3dof_quantile
 from aerotrace.evaluation.metrics3d import nees3, position_errors3
 from aerotrace.experiments.run_2d import REPO_ROOT, _provenance, _summary
 from aerotrace.simulation.outages import outage_mask
@@ -56,11 +59,18 @@ NORMAL_FILTERS: dict[str, dict] = {
     "Gated ESKF + recovery (N=3, suspend gate)": {"gate": True, "recovery_after": 3, "recovery_mode": "suspend"},
     "Gated ESKF + recovery (N=5, suspend gate)": {"gate": True, "recovery_after": 5, "recovery_mode": "suspend"},
     "Gated ESKF + recovery (N=10, suspend gate)": {"gate": True, "recovery_after": 10, "recovery_mode": "suspend"},
+    "Huber ESKF": {"huber": True},
 }
 STRESS_FILTERS: dict[str, dict] = {
     **NORMAL_FILTERS,
     "Gated ESKF + recovery (N=5, reset full P)": {"gate": True, "recovery_after": 5, "recovery_mode": "reset_full"},
 }
+
+
+def _run(inputs, fc: FilterConfig3D, kw: dict):
+    if kw.get("huber"):
+        return run_eskf(inputs, fc, label="Huber ESKF", huber_k=float(np.sqrt(chi2_3dof_quantile(fc.huber_prob))))
+    return run_eskf(inputs, fc, **kw)
 
 
 def _stress_seed(args: tuple) -> dict[str, dict]:
@@ -71,7 +81,7 @@ def _stress_seed(args: tuple) -> dict[str, dict]:
     after = t > burst_end
     out = {}
     for name, kw in STRESS_FILTERS.items():
-        h = run_eskf(s.inputs, fc, **kw)
+        h = _run(s.inputs, fc, kw)
         e = position_errors3(s.truth, h)
         bad = np.flatnonzero(after & (e > RECOVERED_M))
         rec_t = float("nan") if e[-1] > RECOVERED_M else (0.0 if bad.size == 0 else float(t[bad[-1] + 1] - burst_end))
@@ -92,9 +102,10 @@ def _normal_seed(args: tuple) -> dict[str, dict]:
     in_out = outage_mask(s.truth.t_ns, c.outages_s)
     out = {}
     for name, kw in NORMAL_FILTERS.items():
-        h = run_eskf(s.inputs, fc, **kw)
+        h = _run(s.inputs, fc, kw)
         e = position_errors3(s.truth, h)
         applied = h.updated[rows]
+        w = h.weight[rows]
         out[name] = {
             "rmse_m": float(np.sqrt(np.mean(e**2))),
             "rmse_nominal_m": float(np.sqrt(np.mean(e[~in_out] ** 2))),
@@ -102,6 +113,7 @@ def _normal_seed(args: tuple) -> dict[str, dict]:
             "mean_nees": float(nees3(s.truth, h).mean()),
             "containment_95": float(np.mean(nees3(s.truth, h, slice(0, 3)) <= CHI2_3DOF_95)),
             "n_out": int(is_out.sum()), "out_applied": int((applied & is_out).sum()),
+            "out_weight": float(w[is_out].sum()), "good_weight": float(w[~is_out].sum()),
             "n_good": int((~is_out).sum()), "good_rejected": int((~applied & ~is_out).sum()),
             "recoveries": int(h.recovered.sum()),
         }
@@ -124,12 +136,13 @@ def _aggregate(per_seed: list[dict[str, dict]], names: list[str], stress: bool) 
             }
         else:
             n_out, n_good = sum(x["n_out"] for x in r), sum(x["n_good"] for x in r)
-            w_out = sum(x["out_applied"] for x in r) / n_out if n_out else float("nan")
+            w_out = sum(x["out_weight"] for x in r) / n_out if n_out else float("nan")
             est[name] = {
                 **{k: _summary([x[k] for x in r]) for k in ("rmse_m", "rmse_nominal_m", "max_error_m",
                                                              "mean_nees", "containment_95")},
-                "detection_rate": 1.0 - w_out if n_out else float("nan"),
-                "mean_weight_outliers": w_out,  # fraction applied (hard gate: weight 0 or 1)
+                "detection_rate": (1.0 - sum(x["out_applied"] for x in r) / n_out) if n_out else float("nan"),
+                "mean_weight_outliers": w_out,  # hard gate: fraction applied; Huber: mean weight
+                "mean_weight_good": sum(x["good_weight"] for x in r) / n_good,
                 "false_rejection_rate": sum(x["good_rejected"] for x in r) / n_good,
                 "recoveries_per_run": float(np.mean([x["recoveries"] for x in r])),
             }
@@ -176,14 +189,15 @@ def format_normal(res: dict) -> str:
     std = res["levels"][0]["outlier_std_m"]
     lines = [f"3D normal conditions: independent outliers std {std:g} m, biases + 30 s outage, {res['trials']} seeds",
              f"{'filter':<44}{'p':>6}{'RMSE med':>10}{'p95':>8}{'max':>8}{'NEES':>8}{'in95':>7}"
-             f"{'outl. applied':>14}{'good rej.':>10}{'forced/run':>11}"]
+             f"{'outl. w':>8}{'good w':>8}{'good rej.':>10}{'forced/run':>11}"]
     for name in res["levels"][0]["estimators"]:
         for lv in res["levels"]:
             k = lv["estimators"][name]
             w = k["mean_weight_outliers"]
             lines.append(f"{name:<44}{lv['outlier_prob']:>6g}{k['rmse_m']['median']:>10.2f}{k['rmse_m']['p95']:>8.2f}"
                          f"{k['rmse_m']['max']:>8.1f}{k['mean_nees']['mean']:>8.2f}{k['containment_95']['mean']:>7.3f}"
-                         f"{'n/a' if np.isnan(w) else f'{w:.3f}':>14}{k['false_rejection_rate']:>10.4f}"
+                         f"{'n/a' if np.isnan(w) else f'{w:.3f}':>8}{k['mean_weight_good']:>8.3f}"
+                         f"{k['false_rejection_rate']:>10.4f}"
                          f"{k['recoveries_per_run']:>11.3f}")
     return "\n".join(lines)
 

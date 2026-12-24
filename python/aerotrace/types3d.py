@@ -236,8 +236,11 @@ class EskfHistory3D(NavHistory3D):
             Recorded for rejected fixes too.
         rejected: (N,) True where an available fix failed the gate and was
             not applied.
-        recovered: (N,) True where lockout recovery fired (uncertainty
-            reset, fix applied despite failing the gate).
+        recovered: (N,) True where lockout recovery applied a fix that
+            failed the gate.
+        weight: (N,) weight given to each available fix: 1 = used normally,
+            0 = rejected, in between = Huber down-weighted (noise ``R / w``).
+            NaN where no fix was available.
     """
 
     accel_bias: FloatArray = None  # type: ignore[assignment]
@@ -249,6 +252,7 @@ class EskfHistory3D(NavHistory3D):
     nis: FloatArray = None  # type: ignore[assignment]
     rejected: NDArray[np.bool_] = None  # type: ignore[assignment]
     recovered: NDArray[np.bool_] = None  # type: ignore[assignment]
+    weight: FloatArray = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -258,7 +262,7 @@ class EskfHistory3D(NavHistory3D):
         if self.P.shape != (n, 15, 15) or self.updated.shape != (n,) or self.nis.shape != (n,):
             raise ValueError("P / updated / nis have inconsistent shapes")
         _freeze(self.accel_bias, self.gyro_bias, self.P, self.updated, self.innovation, self.S, self.nis)
-        for name in ("rejected", "recovered"):
+        for name in ("rejected", "recovered", "weight"):
             arr = getattr(self, name)
             if arr is not None:
                 if arr.shape != (n,):

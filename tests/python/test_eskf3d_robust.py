@@ -241,6 +241,91 @@ def test_suspend_escapes_burst_lockout_where_gate_and_reset_fail() -> None:
     assert locked["suspend"] == 0
 
 
+
+# ---------------------------------------------------------------------------
+# Huber down-weighting
+# ---------------------------------------------------------------------------
+
+HUBER_K = float(np.sqrt(chi2_3dof_quantile(0.95)))
+
+
+def test_huber_k_is_the_chi2_3dof_95_point_and_config_default() -> None:
+    assert HUBER_K == pytest.approx(2.7955, abs=1e-4)
+    assert FILTER.huber_prob == 0.95
+    d = copy.deepcopy(BASE3D)
+    d["filter"] = {"accel_noise_std": 0.028, "gyro_noise_std": 0.0024, "horizontal_std": 2.0, "vertical_std": 3.0,
+                   "huber_prob": 0.9}
+    assert filter3d_from_dict(d).huber_prob == 0.9
+    d["filter"]["huber_prob"] = 1.0
+    with pytest.raises(ConfigError):
+        filter3d_from_dict(d)
+
+
+def test_huber_with_huge_k_is_exactly_the_plain_filter() -> None:
+    s = build_scenario3d(_cfg(BASE3D, **SHORT))
+    inp = _offset(s, [5], [40.0, 0.0, 0.0])
+    h, ref = run_eskf(inp, FILTER100, huber_k=1e9), run_eskf(inp, FILTER100)
+    np.testing.assert_array_equal(h.position, ref.position)
+    np.testing.assert_array_equal(h.P, ref.P)
+    np.testing.assert_array_equal(h.nis, ref.nis)
+    r = _fix_rows(h, s)
+    assert np.all(h.weight[r] == 1.0) and np.isnan(np.delete(h.weight, r)).all()
+    assert np.all(ref.weight[r] == 1.0)
+
+
+def test_huber_weight_rule_and_update_with_inflated_noise() -> None:
+    """A 40 m outlier at fix 8: weight = k / sqrt(NIS), and the update is the
+    ordinary ESKF update with noise R / w from the same predicted state."""
+    s = build_scenario3d(_cfg(BASE3D, **SHORT))
+    inp = _offset(s, [8], [40.0, 0.0, 0.0])
+    h = run_eskf(inp, FILTER100, huber_k=HUBER_K)
+    r = _fix_rows(h, s)
+    k = r[8]
+    assert h.nis[k] > 50.0
+    w = HUBER_K / np.sqrt(h.nis[k])
+    assert h.weight[k] == pytest.approx(w, rel=1e-12)
+    assert h.updated[r].all() and not h.rejected.any()
+    # Weights obey the rule at every fix (nominal NIS is what is recorded).
+    d = np.sqrt(h.nis[r])
+    np.testing.assert_allclose(h.weight[r], np.minimum(1.0, HUBER_K / d), rtol=1e-12)
+    # The state predicted to fix 8 comes from the same Huber filter fed only
+    # fixes 0-7; fix 8 must then be the ordinary ESKF update with R / w.
+    first8 = EstimatorInputs3D(inp.imu, PositionFixStream3D(inp.fixes.t_ns[:8], inp.fixes.position[:8]), inp.initial)
+    pred = run_eskf(first8, FILTER100, huber_k=HUBER_K)
+    ref = run_eskf(inp, FILTER100)
+    pred_plain = run_eskf(first8, FILTER100)
+    x_pred = (pred.position[k], pred.velocity[k], pred.orientation[k], pred.accel_bias[k], pred.gyro_bias[k])
+    R = measurement_noise3(FILTER100)
+    x1, P1, _, S_nom, nis_nom = eskf_update(x_pred, pred.P[k], inp.fixes.position[8], R / w)
+    np.testing.assert_allclose(h.position[k], x1[0], atol=1e-10)
+    np.testing.assert_allclose(h.P[k], P1, atol=1e-12)
+    np.testing.assert_allclose(h.S[k], S_nom - R / w + R, atol=1e-12)
+    # The outlier pulls the estimate far less than in the plain filter.
+    pull_h = np.linalg.norm(h.position[k] - pred.position[k])
+    pull_ref = np.linalg.norm(ref.position[k] - pred_plain.position[k])
+    assert pull_h < 0.5 * pull_ref
+
+
+def test_huber_on_clean_data_downweights_about_5_percent() -> None:
+    w_all = []
+    for i in range(15):
+        s = build_scenario3d(_cfg(BASE3D, seed=300 + i, **SHORT))
+        h = run_eskf(s.inputs, FILTER100, huber_k=HUBER_K)
+        w_all.extend(h.weight[_fix_rows(h, s)])
+    w_all = np.array(w_all)
+    frac = np.mean(w_all < 1.0)
+    assert abs(frac - 0.05) < 4 * np.sqrt(0.05 * 0.95 / w_all.size)
+    assert w_all.mean() > 0.98
+
+
+def test_invalid_huber_arguments() -> None:
+    s = build_scenario3d(_cfg(BASE3D, timing__duration_s=2.0))
+    with pytest.raises(ValueError):
+        run_eskf(s.inputs, FILTER, gate=True, huber_k=HUBER_K)
+    with pytest.raises(ValueError):
+        run_eskf(s.inputs, FILTER, huber_k=0.0)
+
+
 def test_lockout_study3d_cli(tmp_path: Path) -> None:
     import yaml
 

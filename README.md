@@ -68,7 +68,7 @@ copes *and stays honest*:
 | Gate lockout | a fooled gate rejects all good fixes | recovery after N rejections; Huber weighting | lockout on burst stress test: 34.5 % → 0 % (N = 5) |
 | 3D simulator | real aircraft tilt, turn and feel gravity | quaternion toolkit, 3D IMU + GPS simulation, strapdown integration | perfect sensors integrate back to the truth within 1 mm over 20 s |
 | 3D filter | orientation is nonlinear | error-state Kalman filter (ESKF), 15 error states | position 2.2 m, tilt 0.33°, heading 2.3°, honest (NEES 15.2 vs 15); IMU-only: 2.6 km |
-| 3D robustness | outliers and lockout in 3D | χ² gate + "suspend the gate" lockout recovery for the ESKF | lockout on burst stress tests: up to 43 % → 0 %; the 2D-style reset made it worse (59 %); honesty only partly restored with frequent outliers |
+| 3D robustness | outliers and lockout in 3D | χ² gate + "suspend the gate" lockout recovery; Huber down-weighting | lockout on burst stress tests: up to 43 % → 0 % (both); the 2D-style reset made it worse (59 %); with frequent outliers suspend is more accurate, Huber has smaller worst cases; neither fully restores honesty |
 | C++ port | flight software is C++ | 2D filters in C++17 / Eigen | matches Python to ~1e-13 m |
 
 ## Quick start
@@ -132,7 +132,7 @@ estimator being compared.
 # Error-state Kalman filter: nominal, and with IMU biases + a 30 s outage
 .venv/bin/python -m aerotrace.experiments.run_eskf3d --config configs/sim3d_default.yaml --trials 50
 .venv/bin/python -m aerotrace.experiments.run_eskf3d --config configs/sim3d_bias_outage.yaml --trials 50
-# Outlier gating and lockout recovery in the ESKF (runs seeds in parallel)
+# Outlier gating, lockout recovery and Huber weighting in the ESKF (runs seeds in parallel)
 .venv/bin/python -m aerotrace.experiments.lockout_study3d --trials 100
 ```
 

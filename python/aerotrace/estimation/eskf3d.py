@@ -194,7 +194,8 @@ RECOVERY_MODES = ("suspend", "reset_pv", "reset_full")
 
 
 def run_eskf(inputs: EstimatorInputs3D, cfg: FilterConfig3D, label: str = "ESKF", gate: bool = False,
-             recovery_after: int | None = None, recovery_mode: str = "suspend") -> EskfHistory3D:
+             recovery_after: int | None = None, recovery_mode: str = "suspend",
+             huber_k: float | None = None) -> EskfHistory3D:
     """Replay the IMU and position-fix streams through the ESKF.
 
     At each IMU time ``t_k`` (k > 0): predict from ``t_{k-1}`` using the
@@ -220,11 +221,20 @@ def run_eskf(inputs: EstimatorInputs3D, cfg: FilterConfig3D, label: str = "ESKF"
 
       The reset modes were measured to *worsen* lockout in 3D (see
       ``docs/estimation_math.md`` §17); they are kept for that comparison.
+
+    * ``huber_k`` (no gate): soft down-weighting instead of a yes/no gate.
+      With ``d = sqrt(NIS)`` of the fix, it is applied with weight
+      ``w = min(1, huber_k / d)``, i.e. with noise ``R / w``. Ordinary fixes
+      are used normally; a surprising one still counts, but its pull on the
+      state is capped. Nothing is ever rejected, so there is nothing to lock
+      out. The recorded NIS uses the nominal ``S`` (before re-weighting).
     """
     if recovery_after is not None and (not gate or recovery_after < 1):
         raise ValueError("recovery_after must be >= 1 and requires gate=True")
     if recovery_mode not in RECOVERY_MODES:
         raise ValueError(f"recovery_mode must be one of {RECOVERY_MODES}")
+    if huber_k is not None and (gate or not huber_k > 0.0):
+        raise ValueError("huber_k must be > 0 and cannot be combined with a gate")
     imu, ini = inputs.imu, inputs.initial
     n = imu.t_ns.size
     fix_at = np.full(n, -1, dtype=np.int64)
@@ -245,6 +255,7 @@ def run_eskf(inputs: EstimatorInputs3D, cfg: FilterConfig3D, label: str = "ESKF"
     innov = np.full((n, 3), np.nan)
     S_hist = np.full((n, 3, 3), np.nan)
     nis = np.full(n, np.nan)
+    weight = np.full(n, np.nan)
 
     x: NominalState = (ini.position.copy(), ini.velocity.copy(), ini.orientation.copy(), np.zeros(3), np.zeros(3))
     P = initial_covariance(inputs, cfg)
@@ -265,6 +276,11 @@ def run_eskf(inputs: EstimatorInputs3D, cfg: FilterConfig3D, label: str = "ESKF"
         if j >= 0:
             z = inputs.fixes.position[j]
             apply = True
+            w = 1.0
+            if huber_k is not None:
+                _, _, d2 = innovation3(x, P, z, R)
+                d = float(np.sqrt(d2))
+                w = 1.0 if d <= huber_k else huber_k / d
             if threshold is not None:
                 y, S, d2 = innovation3(x, P, z, R)
                 if suspended and d2 <= threshold:
@@ -292,15 +308,19 @@ def run_eskf(inputs: EstimatorInputs3D, cfg: FilterConfig3D, label: str = "ESKF"
                 else:
                     streak = 0
             if apply:
-                x, P, innov[k], S_hist[k], nis_k = eskf_update(x, P, z, R)
+                x, P, innov[k], S_hist[k], nis_k = eskf_update(x, P, z, R if w == 1.0 else R / w)
+                if huber_k is not None:
+                    S_hist[k] = S_hist[k] - R / w + R  # report the nominal S, matching the NIS
+                    nis_k = d2
                 nis[k] = d2 if recovered[k] else nis_k  # for a recovery, keep the NIS that failed
                 updated[k] = True
+            weight[k] = w if apply else 0.0
         out["p"][k], out["v"][k], out_q[k], out["ba"][k], out["bg"][k] = x
         out_P[k] = P
     return EskfHistory3D(label=label, t_ns=imu.t_ns.copy(), position=out["p"], velocity=out["v"],
                          orientation=out_q, accel_bias=out["ba"], gyro_bias=out["bg"], P=out_P,
                          updated=updated, innovation=innov, S=S_hist, nis=nis,
-                         rejected=rejected, recovered=recovered)
+                         rejected=rejected, recovered=recovered, weight=weight)
 
 
 def run_gated_eskf(inputs: EstimatorInputs3D, cfg: FilterConfig3D) -> EskfHistory3D:
@@ -315,3 +335,12 @@ def run_recovery_eskf(inputs: EstimatorInputs3D, cfg: FilterConfig3D, recovery_a
     names = {"suspend": "suspend gate", "reset_pv": "reset pos/vel P", "reset_full": "reset full P"}
     return run_eskf(inputs, cfg, label=f"Gated ESKF + recovery (N={n}, {names[mode]})", gate=True,
                     recovery_after=n, recovery_mode=mode)
+
+
+def run_huber_eskf(inputs: EstimatorInputs3D, cfg: FilterConfig3D) -> EskfHistory3D:
+    """ESKF with Huber down-weighting of position fixes (no gate).
+
+    ``k = sqrt(chi2_3(cfg.huber_prob))`` (2.80 at 0.95): fixes up to that
+    many sigmas are used normally; beyond, weight ``k / sqrt(NIS)``.
+    """
+    return run_eskf(inputs, cfg, label="Huber ESKF", huber_k=float(np.sqrt(chi2_3dof_quantile(cfg.huber_prob))))

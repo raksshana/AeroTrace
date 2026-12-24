@@ -792,6 +792,8 @@ a χ²₃ gate protect against outliers, and which lockout recovery works?
   * plain ESKF;
   * gated ESKF (gate at 0.999, threshold 16.27);
   * suspend-mode recovery with N = 3, 5 and 10;
+  * Huber ESKF: no gate; fixes beyond k = √χ²₃(0.95) = 2.80 σ get weight
+    k / √NIS (results in the Huber subsection below);
   * in the stress test only, the 2D-style full covariance reset (N = 5).
 * **Definitions:** *locked out* = final error > 10 m.
 
@@ -870,9 +872,57 @@ outage dominates), NEES about 17, and wrongly rejects 0.09 % of good fixes
    p = 0.05 and 60 at p = 0.2, σ_o = 20 m). The few outliers that pass the
    gate (about 5 %) do lasting damage to the attitude and bias states,
    which the filter does not account for. A gate alone cannot fix this.
-   Candidate remedies, not implemented: inflating the covariance after
-   suspicious fixes, soft (Huber-type) weighting in 3D, or a tighter gate
-   on the bias and attitude states.
+   Huber weighting was then tested (next subsection) and does not fix it
+   either. Remaining candidates, not implemented: inflating the covariance
+   after suspicious fixes, or a tighter gate on the bias and attitude
+   states.
+
+### Huber down-weighting in 3D
+
+**Question.** Does soft weighting (the 2D Huber filter, math in
+`estimation_math.md` §17) avoid lockout in 3D and restore honesty?
+
+Same seeds and data as above (the rows for the other filters are
+bit-identical to the run without Huber).
+
+**Stress test.** Huber locked out in **0 %** of runs in all four burst
+cases and recovered in 100 %. Its accuracy matched the plain ESKF: worst
+case (5 × 12 m @ 5 s) median / p95 / max RMSE 4.2 / 5.0 / 5.4 m, vs.
+6.5 / 9.8 / 11.2 m for suspend N = 5.
+
+**Normal conditions** (median / p95 / max RMSE in m; mean NEES, honest 15;
+fraction of 95 % confidence regions that contain the truth, ideal 0.95;
+mean weight given to outliers):
+
+| σ_o, p | Gated | Suspend N = 5 | Huber |
+|---|---|---|---|
+| 20 m, 0.05 | 12.0 / 24 / 61; NEES 25; 0.93; 0.05 | 11.8 / 23 / 27; NEES 21; 0.94; 0.05 | 13.0 / 26 / 36; NEES 23; 0.91; 0.31 |
+| 20 m, 0.2 | 16.2 / 72 / 376; NEES 70; 0.88; 0.05 | **15.6 / 32** / 117; NEES 60; **0.91**; 0.06 | 21.4 / 47 / **93**; NEES **55**; 0.71; 0.30 |
+| 8 m, 0.1 | 13.6 / 39 / 5710; NEES 7891; 0.88 | 13.6 / 29 / 81; NEES 24; 0.90 | 13.8 / 29 / **49**; NEES **23**; 0.88 |
+| 8 m, 0.2 | 16.8 / 239 / 5656; NEES 12521; 0.79 | **16.3** / 37 / 111; NEES 36; **0.84** | 17.4 / 37 / **55**; NEES **32**; 0.79 |
+
+With no outliers, Huber gives 11.6 m median RMSE and NEES 16.9 (gate:
+11.5 m, 17.1); it down-weights about 5 % of good fixes by design, mean
+weight 0.995.
+
+**Findings.**
+
+1. **Huber cannot lock out**, since it never discards a fix, and needs no
+   recovery logic. On bursts it is the most accurate robust filter.
+2. **It lets more of each outlier through.** A 20 m outlier keeps about
+   30 % weight (an 8 m one about 63 %), whereas the gate removes about
+   95 % of 20 m outliers outright. With frequent large outliers this costs
+   typical accuracy: 21.4 vs 15.6 m median at p = 0.2.
+3. **It has the best worst cases** (max RMSE 93 vs 117 m; 55 vs 111 m),
+   because no single decision can go badly wrong.
+4. **It does not restore honesty.** Mean NEES is similar (55 vs 60) but its
+   95 % regions contain the truth only 71 % of the time at p = 0.2 (suspend:
+   91 %). Each down-weighted outlier still shrinks P as if it carried real
+   information, while it actually pulls the state in a biased direction.
+5. **Verdict:** suspend N = 5 remains the default for frequent outliers;
+   Huber is the simpler option when bursts, not frequent outliers, are the
+   main threat. A hybrid (Huber inside the gate, gate + suspend outside)
+   is untested.
 
 **Limits.**
 
