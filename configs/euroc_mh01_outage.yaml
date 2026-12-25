@@ -1,0 +1,43 @@
+# EuRoC MH_01_easy with a 20 s position-fix outage during fast flight.
+#
+# The IMU samples are the real recording. The position fixes are NOT real
+# GNSS: they are the dataset's reference position plus Gaussian noise of the
+# size declared below (an abstract absolute position sensor). The reference
+# trajectory is used only for evaluation.
+#
+# Data: data/raw/euroc/MH_01_easy.zip (see data/README.md for download).
+seed: 20261223
+
+dataset:
+  path: data/raw/euroc/MH_01_easy.zip
+  # The MAV rests on the ground from about 20 s to 30 s after the first
+  # reference sample (reference speed < 1 cm/s). Alignment uses 20-28 s.
+  align_start_s: 20.0
+  align_s: 8.0
+  end_s: null            # until the reference ends (about 182 s)
+
+position_fix:            # synthetic, GNSS-like sizes (not real satellite data)
+  rate_hz: 1.0
+  horizontal_std: 1.0
+  vertical_std: 1.5
+
+initial:
+  position_std: 1.0      # m, drawn and declared
+  velocity_std: 0.05     # m/s, declared; the estimate is 0 (at rest)
+  attitude_std: 0.035    # rad (2 deg): heading-aid error, drawn; declared per axis
+
+# Run time 50-70 s = 78-98 s after the first reference sample, where the
+# reference speed is up to about 2 m/s.
+outages_s: [[50.0, 70.0]]
+
+filter:
+  # ADIS16448 datasheet values from imu0/sensor.yaml, converted to per-sample
+  # std at 200 Hz: density * sqrt(200).
+  accel_noise_std: 0.028284      # 2.0e-3 m/s^2/sqrt(Hz)
+  gyro_noise_std: 0.0023997      # 1.6968e-4 rad/s/sqrt(Hz)
+  accel_bias_rw_std: 3.0e-3      # m/s^3/sqrt(Hz)
+  gyro_bias_rw_std: 1.9393e-5    # rad/s^2/sqrt(Hz)
+  accel_bias_initial_std: 0.2    # m/s^2: not calibrated at rest (inseparable from tilt)
+  gyro_bias_initial_std: 0.003   # rad/s: residual after the at-rest gyro calibration
+  horizontal_std: 1.0
+  vertical_std: 1.5

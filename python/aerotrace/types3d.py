@@ -90,8 +90,55 @@ class GroundTruth3D:
 
 
 @dataclass(frozen=True)
+class ReferenceTrajectory3D:
+    """Externally measured reference motion of a real recording (evaluation only).
+
+    For a real dataset there is no perfect "truth": this is the dataset's
+    best reference (e.g. motion capture fused offline), resampled onto the
+    IMU time grid. It has the fields the evaluation metrics need, and none
+    of the perfect-sensor fields of :class:`GroundTruth3D`.
+
+    Attributes:
+        t_ns: (N,) sample times, integer ns (the IMU grid).
+        position, velocity: (N, 3) in W (m, m/s).
+        orientation: (N, 4) unit quaternion, body -> world.
+        accel_bias, gyro_bias: (N, 3) reference IMU bias estimates, or None.
+            These are themselves estimates from the dataset's offline fusion.
+    """
+
+    t_ns: IntArray
+    position: FloatArray
+    velocity: FloatArray
+    orientation: FloatArray
+    accel_bias: FloatArray | None = None
+    gyro_bias: FloatArray | None = None
+
+    def __post_init__(self) -> None:
+        _check_times(self.t_ns, "ReferenceTrajectory3D")
+        n = self.t_ns.size
+        _check_rows(self.position, n, 3, "ReferenceTrajectory3D.position")
+        _check_rows(self.velocity, n, 3, "ReferenceTrajectory3D.velocity")
+        _check_rows(self.orientation, n, 4, "ReferenceTrajectory3D.orientation")
+        _check_unit_quats(self.orientation, "ReferenceTrajectory3D.orientation")
+        _freeze(self.t_ns, self.position, self.velocity, self.orientation)
+        for name in ("accel_bias", "gyro_bias"):
+            arr = getattr(self, name)
+            if arr is not None:
+                _check_rows(arr, n, 3, f"ReferenceTrajectory3D.{name}")
+                _freeze(arr)
+
+    @property
+    def t(self) -> FloatArray:
+        return ns_to_s(self.t_ns)  # type: ignore[return-value]
+
+
+#: Anything the 3D metrics can score against: simulated truth or a real reference.
+Reference3D = GroundTruth3D | ReferenceTrajectory3D
+
+
+@dataclass(frozen=True)
 class ImuStream3D:
-    """Synthetic strapdown IMU samples, in the body frame.
+    """Strapdown IMU samples (synthetic or recorded), in the body frame.
 
     Sample ``k`` is taken at ``t_ns[k]``.
 
@@ -151,6 +198,9 @@ class InitialEstimate3D:
         orientation: (4,) unit quaternion estimate, body -> world.
         position_std, velocity_std, attitude_std: per-axis 1-sigma of the
             estimate errors (m, m/s, rad).
+        accel_bias, gyro_bias: (3,) initial IMU bias estimates (m/s^2,
+            rad/s), e.g. from a start-up calibration; None means zero. Their
+            uncertainty is set by the filter configuration.
     """
 
     position: FloatArray
@@ -159,6 +209,8 @@ class InitialEstimate3D:
     position_std: float
     velocity_std: float
     attitude_std: float
+    accel_bias: FloatArray | None = None
+    gyro_bias: FloatArray | None = None
 
     def __post_init__(self) -> None:
         for name in ("position", "velocity"):
@@ -172,6 +224,12 @@ class InitialEstimate3D:
             if not getattr(self, name) > 0.0:
                 raise ValueError(f"{name} must be > 0")
         _freeze(self.position, self.velocity, self.orientation)
+        for name in ("accel_bias", "gyro_bias"):
+            a = getattr(self, name)
+            if a is not None:
+                if a.shape != (3,) or not np.all(np.isfinite(a)):
+                    raise ValueError(f"{name} must be a finite (3,) array")
+                _freeze(a)
 
 
 @dataclass(frozen=True)

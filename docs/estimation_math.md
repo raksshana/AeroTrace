@@ -904,3 +904,100 @@ honest measurement that is merely noisier. An outlier is not noisier, it is
 *biased*, so the remaining pull is a systematic error that P is never told
 about, while P still shrinks after the update. With frequent outliers the
 filter therefore becomes overconfident (measured in `experiments.md`).
+
+## 18. Real data: static alignment, noise tuning by NIS, and heading
+
+Code: `estimation/alignment.py`, `datasets/euroc.py`,
+`datasets/euroc_scenario.py`, `experiments/run_euroc.py`; tests:
+`tests/python/test_euroc.py`.
+
+### Static alignment (start-up, IMU only)
+
+While the vehicle is at rest, the accelerometer measures only the reaction
+to gravity plus its errors, and the gyroscope measures only its bias (Earth
+rotation, 7.3e-5 rad/s, is far below a MEMS gyro bias). Over a window of
+`n` still samples:
+
+```
+u_b  = mean(f) / |mean(f)|     world-up seen from the body  -> roll and pitch
+b_g  = mean(w)                 gyro bias, std ≈ σ_w / √n
+```
+
+The window is rejected if the gyro std exceeds 0.02 rad/s per axis or
+`| |mean f| − g |` exceeds 0.3 m/s² (the vehicle is not still).
+
+**What alignment cannot do.**
+
+* **Accelerometer bias looks exactly like tilt at rest.** A bias component
+  `b⊥` perpendicular to gravity tilts the measured "up" by about
+  `|b⊥| / g`. On MH_01 the reference accelerometer bias (0.14 m/s²) gives
+  0.8°, which is the initial tilt error measured. The accelerometer bias is
+  therefore initialized to zero with a wide prior (0.2 m/s²) and learned in
+  flight.
+* **Heading is invisible at rest** without a magnetometer or a
+  navigation-grade gyro. It must come from an external aid.
+
+### TRIAD: attitude from "up" and "north"
+
+Given world-up `u_b` (trusted exactly) and an approximate world-north `n_b`,
+both seen from the body:
+
+```
+e_b = normalize(n_b × u_b)        east
+n_b' = u_b × e_b                  north, made exactly perpendicular to up
+R (body → world) has rows e_b, n_b', u_b
+```
+
+Only the part of `n_b` perpendicular to `u_b` matters, so it sets heading
+alone. On EuRoC, the heading aid is modelled as the reference heading with
+a random error `δψ ~ N(0, σ²)` about world-vertical:
+`q₀ = Exp([0, 0, δψ]) ⊗ q_TRIAD`. This leaves the IMU-derived tilt
+untouched, which a test checks.
+
+### Tuning IMU noise with NIS (no reference needed)
+
+Datasheet noise densities describe a sensor on a bench. On a multirotor,
+motor vibration adds broadband noise: at rest with motors spinning, the
+EuRoC accelerometer std was 1.5–2× the datasheet value. A filter given the
+datasheet value is overconfident.
+
+NIS needs only the filter's own innovation and covariance:
+
+```
+NIS_k = y_kᵀ S_k⁻¹ y_k,    E[NIS] = 3 for 3D fixes when the filter is honest
+```
+
+The white-noise stds are scaled by `k ∈ {1, 2, 4, 8, 16}`, and the `k`
+whose pooled NIS over all fixes is closest to 3 (in log ratio) is chosen.
+NEES, which needs the reference, is used only to *check* that choice
+afterwards.
+
+Caveat: here NIS is a weak signal. `S = P_pp + R`, and the 1–1.5 m fix noise
+`R` dominates, so NIS moves only from 3.55 to 2.82 over a 16× change in IMU
+noise (NEES moves from 31 to 6).
+
+### Heading error about world-vertical
+
+Euler yaw is a poor heading metric for the EuRoC IMU, whose x axis points
+nearly up (pitch about −70°). Near pitch ±90° the Z-Y-X angles mix yaw and
+roll: a rotation about the near-vertical body x axis is booked as roll and
+leaves yaw unchanged. The physical heading error is the rotation about
+world-vertical:
+
+```
+δψ = [Log(q_true ⊗ q_est*)]_z
+```
+
+Its filter-predicted variance is `u_bᵀ P_θθ u_b`, with `u_b` the world-up
+in body coordinates, since `δθ` is a body-frame error and
+`[R δθ]_z = u_b · δθ`.
+
+### Synthetic position aiding on real data
+
+The fixes are `z = p_ref(t) + ν`, with `ν ~ N(0, diag(σ_h², σ_h², σ_v²))`,
+on every 200th IMU timestamp. The reference is resampled onto the IMU grid
+by linear interpolation, with slerp for attitude; it is sampled at 200 Hz,
+so no interpolation spans more than 5 ms. The fixes are generated from the
+reference, but their errors are independent of it. The estimator never sees
+the reference itself, only these noisy samples.
+

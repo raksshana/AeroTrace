@@ -54,14 +54,24 @@ def strapdown_step(
 
 
 def run_strapdown(inputs: EstimatorInputs3D, label: str = "Strapdown (IMU only)") -> NavHistory3D:
-    """Dead-reckon the whole IMU stream from the initial estimate. Ignores position fixes."""
+    """Dead-reckon the whole IMU stream from the initial estimate. Ignores position fixes.
+
+    If the initial estimate carries IMU bias estimates, they are subtracted
+    from every sample (a fixed start-up calibration); otherwise the raw
+    samples are integrated.
+    """
     imu, ini = inputs.imu, inputs.initial
+    accel, gyro = imu.accel, imu.gyro
+    if ini.accel_bias is not None:
+        accel = accel - ini.accel_bias
+    if ini.gyro_bias is not None:
+        gyro = gyro - ini.gyro_bias
     n = imu.t_ns.size
     P, V, Q = np.empty((n, 3)), np.empty((n, 3)), np.empty((n, 4))
     p, v, q = ini.position.copy(), ini.velocity.copy(), ini.orientation.copy()
     P[0], V[0], Q[0] = p, v, q
     dts = np.diff(imu.t_ns) / 1e9
     for k in range(n - 1):
-        p, v, q = strapdown_step(p, v, q, imu.accel[k], imu.gyro[k], imu.accel[k + 1], imu.gyro[k + 1], dts[k])
+        p, v, q = strapdown_step(p, v, q, accel[k], gyro[k], accel[k + 1], gyro[k + 1], dts[k])
         P[k + 1], V[k + 1], Q[k + 1] = p, v, q
     return NavHistory3D(label=label, t_ns=imu.t_ns.copy(), position=P, velocity=V, orientation=Q)

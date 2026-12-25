@@ -201,7 +201,7 @@ def run_eskf(inputs: EstimatorInputs3D, cfg: FilterConfig3D, label: str = "ESKF"
     At each IMU time ``t_k`` (k > 0): predict from ``t_{k-1}`` using the
     samples at both ends, then update if a fix exists at exactly ``t_k``. A
     fix at ``t_0`` is applied before any prediction. Initial bias estimates
-    are zero; the initial covariance comes from the declared initial stds.
+    come from ``inputs.initial`` (zero if not given); the initial covariance comes from the declared initial stds.
 
     Robustness options (off by default; same logic as the 2D filter):
 
@@ -257,7 +257,9 @@ def run_eskf(inputs: EstimatorInputs3D, cfg: FilterConfig3D, label: str = "ESKF"
     nis = np.full(n, np.nan)
     weight = np.full(n, np.nan)
 
-    x: NominalState = (ini.position.copy(), ini.velocity.copy(), ini.orientation.copy(), np.zeros(3), np.zeros(3))
+    ba0 = np.zeros(3) if ini.accel_bias is None else ini.accel_bias.copy()
+    bg0 = np.zeros(3) if ini.gyro_bias is None else ini.gyro_bias.copy()
+    x: NominalState = (ini.position.copy(), ini.velocity.copy(), ini.orientation.copy(), ba0, bg0)
     P = initial_covariance(inputs, cfg)
     P0_full = P.copy()
     P_pv0 = P[0:6, 0:6].copy()

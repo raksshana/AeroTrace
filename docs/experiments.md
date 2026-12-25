@@ -1,8 +1,14 @@
-# Experiments — 2D synthetic scenarios
+# Experiments
 
-All data here is **synthetic**: a simulated trajectory, a simulated
-world-frame accelerometer, and synthetic GNSS-like Cartesian position fixes.
-Nothing below is evidence about real sensors, real GNSS, or real flight.
+Every section except the last is **synthetic**: a simulated trajectory,
+simulated IMU readings, and synthetic GNSS-like Cartesian position fixes.
+Those sections are not evidence about real sensors, real GNSS, or real
+flight.
+
+The last section, **"Real IMU data: EuRoC MH_01_easy"**, uses a real
+recorded IMU. Its position fixes are still synthetic (generated from the
+dataset's reference trajectory), and it is evaluated against that
+reference.
 
 ## Scenarios
 
@@ -12,8 +18,8 @@ Nothing below is evidence about real sensors, real GNSS, or real flight.
 | `configs/synthetic_outage.yaml` | Identical, plus a fix outage over [40, 70) s (30 fixes removed) |
 
 Both use a **matched** filter: the filter's assumed noise equals the
-simulator's true noise. This is the idealized best case. Mismatched noise,
-accelerometer bias, outliers, and longer outages are not yet evaluated.
+simulator's true noise. This is the idealized best case. Accelerometer bias,
+outliers and real (unmatched) sensor noise are evaluated in later sections.
 
 Estimators:
 - **B0, dead reckoning:** accelerometer only, from the shared initial estimate.
@@ -934,3 +940,132 @@ weight 0.995.
 * *Locked out* and *recovered* are threshold choices.
 * Python only.
 
+
+## Real IMU data: EuRoC MH_01_easy
+
+**Question.** Does the 3D ESKF work on a real, recorded IMU, and does it
+stay honest? Also: are the datasheet noise values right for a flying
+multirotor?
+
+**Commands.**
+
+```bash
+.venv/bin/python -m aerotrace.experiments.run_euroc --config configs/euroc_mh01.yaml --trials 50
+.venv/bin/python -m aerotrace.experiments.run_euroc --config configs/euroc_mh01_outage.yaml --trials 50
+```
+
+**Setup** (math in `estimation_math.md` §18; data in `data/README.md`).
+
+* **Real:** the ADIS16448 IMU at 200 Hz, from EuRoC MH_01_easy (Machine Hall,
+  indoor multirotor flight). The run covers 154 s, from the end of an at-rest
+  period to the end of the reference.
+* **Synthetic:**
+  * position fixes at 1 Hz: the reference position plus N(0, 1 m)
+    horizontally and N(0, 1.5 m) vertically. This is *not* real GNSS, and
+    the dataset has none;
+  * the initial position error (σ = 1 m);
+  * the heading-aid error (σ = 2°).
+* **Evaluation:** against the dataset's reference trajectory, an offline
+  fusion of laser-tracker positions with the IMU, resampled to the IMU
+  timestamps.
+* **Start-up:**
+  * static alignment over 8 s of rest gives tilt and gyro bias, from the IMU
+    only;
+  * the accelerometer bias starts at 0 with σ = 0.2 m/s²;
+  * the gyro bias prior is σ = 0.003 rad/s.
+* **Filter:** datasheet noise from `imu0/sensor.yaml`, with the white-noise
+  stds scaled by k = 1, 2, 4, 8 or 16. The k is chosen by NIS alone.
+* **Seeds:** 50. The real IMU is identical in every seed; only the synthetic
+  parts change.
+
+**Data checks before use** (also asserted in tests):
+
+* timestamps strictly increasing, 5 ms apart (jitter ±0.3 µs), no gaps, no
+  non-finite values;
+* only 78 % of reference timestamps fall exactly on IMU samples, so the
+  reference is interpolated;
+* `q_RS` is body → world: the bias-corrected specific force rotated into R,
+  minus the reference acceleration, averages `[0.001, 0.000, 9.809]` m/s²
+  (the conjugate convention gives nonsense);
+* gyro integration matches the reference attitude to 0.1° per second
+  (median).
+
+### Results (measured, 50 seeds; median across seeds)
+
+Noise tuning (NIS and NEES honest values: 3 and 9; "in95" = fraction of
+time the true position lies inside the filter's 95 % region):
+
+| Noise × datasheet | Pooled NIS | NEES (9) | in95 | Position RMSE | Heading RMSE | Gyro-bias error |
+|---|---|---|---|---|---|---|
+| 1 | 3.55 | **30.7** | 0.84 | 1.48 m | 14.5° | 0.12 °/s |
+| 2 | 3.41 | 23.2 | 0.87 | 1.43 m | 14.2° | 0.12 °/s |
+| 4 | 3.19 | 14.1 | 0.92 | 1.38 m | 11.7° | 0.10 °/s |
+| **8 (NIS-tuned)** | **2.97** | **8.3** | **0.95** | **1.35 m** | 7.2° | 0.07 °/s |
+| 16 | 2.82 | 5.8 | 0.97 | 1.37 m | 4.6° | 0.04 °/s |
+
+Other measurements:
+
+* **Fixes alone** would give an error of √(1² + 1² + 1.5²) = 2.06 m RMS. The
+  filter gives 1.35 m.
+* **Tilt RMSE:** 0.71°. The initial tilt error from alignment was 0.88°, as
+  predicted from the accelerometer bias (`|b⊥|/g`).
+* **Final accelerometer-bias error:** 0.013 m/s², against a reference bias
+  of 0.14 m/s².
+* **Static alignment:** the gyro bias came out as (−0.00331, 0.02085,
+  0.07980) rad/s, against a reference of (−0.00318, 0.02127, 0.07849). The
+  largest component is 4.5 °/s.
+* **IMU-only strapdown**, from the aligned start: 2.3 m after 10 s, 21 m
+  after 30 s, 225 m after 60 s, and 4.9 km at the end.
+* **20 s fix outage** (run time 50–70 s, speeds up to about 2 m/s): error at
+  the end of the outage 38 m [17, 69] (5th–95th percentile across seeds),
+  against the filter's own 1σ of 32 m. NEES stays at 8.7. Over the whole
+  run, position RMSE is 6.6 m.
+
+### Findings
+
+1. **The filter works on real data.** With 1 m synthetic fixes it tracks
+   the real flight at 1.35 m RMSE, better than the fixes alone. It learns the
+   real gyro and accelerometer biases, matching the dataset's own estimates
+   (figure `euroc_overview.png`).
+
+2. **Datasheet noise makes the filter overconfident on a flying
+   multirotor.** NEES is 31, against an honest 9. Motor vibration adds noise
+   that a bench datasheet does not include. At rest, with the motors
+   spinning, the accelerometer std was already 1.5–2× the datasheet value.
+
+3. **Tuning by NIS alone, with no reference, gave an honest filter.** NIS
+   picked ×8. The reference then confirmed NEES 8.3 against 9, and 95 %
+   containment of 0.95. NIS is a weak tuning signal here, though: it moves
+   only from 3.55 to 2.82 across a 16× noise range, because the fix noise
+   dominates `S`.
+
+4. **Heading is the weakest state (7° RMSE), and the filter knows it.** The
+   heading error grows when the drone moves slowly and shrinks during
+   accelerations, and the filter's own heading σ follows it (figure
+   `euroc_errors.png`). With no magnetometer, heading is only observable
+   through horizontal acceleration, which this slow indoor flight provides
+   little of, seen through 1 m-noise fixes.
+
+5. **Outages on a real IMU.** In 20 s without fixes the error grows to
+   about 38 m. This is mostly gravity leaking through the residual tilt
+   error: 0.8° of tilt leaks 0.14 m/s², which is about 27 m in 20 s. The
+   filter's predicted uncertainty grows at the same rate.
+
+6. **Aligned strapdown drifts much more slowly at first (21 m in 30 s) than
+   the outage error would suggest.** At rest, alignment folds the
+   accelerometer bias into the tilt, so the two largely cancel until the
+   vehicle rotates. They stop cancelling after that: strapdown reaches 225 m
+   at 60 s.
+
+**Limits.**
+
+* One sequence; the noise scale was tuned and evaluated on the same data.
+  The next check is a second sequence.
+* Fixes are synthetic: white, independent and unbiased. Real GNSS errors
+  are correlated in time, and indoor flight has no GNSS at all.
+* The reference is itself an estimate; its biases especially are not ground
+  truth.
+* A single scale factor applies to both accelerometer and gyro white noise;
+  the bias random walks keep their datasheet values.
+* The heading aid is modelled (reference plus noise), not a real sensor.
+* Gravity is fixed at 9.81 m/s². The value measured here is 9.809.
