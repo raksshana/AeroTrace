@@ -59,11 +59,16 @@ class NotAtRestError(ValueError):
     """The alignment window does not look stationary."""
 
 
-def static_alignment(accel: FloatArray, gyro: FloatArray) -> StaticAlignment:
+def static_alignment(accel: FloatArray, gyro: FloatArray, max_gyro_std: float = MAX_GYRO_STD) -> StaticAlignment:
     """Align from IMU samples recorded while the vehicle is at rest.
 
     Raises :class:`NotAtRestError` if the gyro varies too much or the mean
     specific force is not close to ``g`` (the window is not stationary).
+
+    ``max_gyro_std`` can be raised for a vehicle resting with its motors
+    running: the vibration is zero-mean, so it inflates the spread but not
+    the mean that becomes the bias estimate. Confirm stillness some other way
+    (e.g. a speed check) before raising it.
     """
     accel, gyro = np.asarray(accel, dtype=np.float64), np.asarray(gyro, dtype=np.float64)
     if accel.ndim != 2 or accel.shape[1] != 3 or accel.shape != gyro.shape or accel.shape[0] < 2:
@@ -71,7 +76,7 @@ def static_alignment(accel: FloatArray, gyro: FloatArray) -> StaticAlignment:
     f = accel.mean(axis=0)
     gstd = gyro.std(axis=0)
     mismatch = abs(float(np.linalg.norm(f)) - GRAVITY_MAGNITUDE)
-    if np.any(gstd > MAX_GYRO_STD) or mismatch > MAX_GRAVITY_MISMATCH:
+    if np.any(gstd > max_gyro_std) or mismatch > MAX_GRAVITY_MISMATCH:
         raise NotAtRestError(f"window is not at rest: gyro std {gstd} rad/s, | |f| - g | = {mismatch:.3f} m/s^2")
     return StaticAlignment(up_body=f / np.linalg.norm(f), gyro_bias=gyro.mean(axis=0), accel_mean=f,
                            gyro_std=gstd, accel_std=accel.std(axis=0), n_samples=int(accel.shape[0]))

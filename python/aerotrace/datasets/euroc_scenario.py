@@ -33,7 +33,7 @@ import yaml
 from aerotrace.config import ConfigError, _nonneg, _positive, _take
 from aerotrace.config3d import FilterConfig3D, filter3d_from_dict
 from aerotrace.datasets.euroc import EurocSequence, resample_reference
-from aerotrace.estimation.alignment import StaticAlignment, attitude_from_up_and_north, static_alignment
+from aerotrace.estimation.alignment import MAX_GYRO_STD, StaticAlignment, attitude_from_up_and_north, static_alignment
 from aerotrace.geometry import quat_conjugate, quat_exp, quat_multiply, rotate
 from aerotrace.simulation.outages import outage_mask
 from aerotrace.simulation.sensors3d import inject_outliers3
@@ -58,6 +58,8 @@ class EurocRunConfig:
         align_start_s: start of the at-rest alignment window, seconds after the
             first reference sample.
         align_s: alignment window length (s); the run starts at its end.
+        align_max_gyro_std: stillness limit for the alignment window (rad/s,
+            per-axis gyro std); raise only for a vehicle resting with motors on.
         end_s: end of the run, seconds after the first reference sample (None = reference end).
         fix_rate_hz: synthetic position-fix rate (must divide the IMU rate).
         horizontal_std, vertical_std: synthetic fix noise (m), also given to the filter as R.
@@ -83,6 +85,7 @@ class EurocRunConfig:
     velocity_std: float
     attitude_std: float
     outages_s: tuple[tuple[float, float], ...]
+    align_max_gyro_std: float = MAX_GYRO_STD
 
 
 @dataclass(frozen=True)
@@ -116,7 +119,7 @@ def build_euroc_scenario(seq: EurocSequence, cfg: EurocRunConfig) -> EurocScenar
         raise ValueError("run window must lie inside the reference span and after the alignment window")
 
     in_align = (imu.t_ns >= a0) & (imu.t_ns < a1)
-    alignment = static_alignment(imu.accel[in_align], imu.gyro[in_align])
+    alignment = static_alignment(imu.accel[in_align], imu.gyro[in_align], cfg.align_max_gyro_std)
 
     run = (imu.t_ns >= a1) & (imu.t_ns <= t_end)
     t_abs = imu.t_ns[run]
@@ -168,7 +171,7 @@ def euroc_config_from_dict(d: dict[str, Any], base_dir: Path) -> EurocRunConfig:
     if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
         raise ConfigError("'seed' must be a non-negative integer")
     try:
-        ds = _take(d["dataset"], {"path", "align_start_s", "align_s", "end_s"}, "dataset")
+        ds = _take(d["dataset"], {"path", "align_start_s", "align_s", "end_s", "align_max_gyro_std"}, "dataset")
         fx = _take(d["position_fix"], {"rate_hz", "horizontal_std", "vertical_std", "outlier_prob", "outlier_std"},
                    "position_fix")
         ini = _take(d["initial"], {"position_std", "velocity_std", "attitude_std"}, "initial")
@@ -184,6 +187,7 @@ def euroc_config_from_dict(d: dict[str, Any], base_dir: Path) -> EurocRunConfig:
             align_start_s=_nonneg(ds["align_start_s"], "dataset.align_start_s"),
             align_s=_positive(ds["align_s"], "dataset.align_s"),
             end_s=None if end_s is None else _positive(end_s, "dataset.end_s"),
+            align_max_gyro_std=_positive(ds.get("align_max_gyro_std", MAX_GYRO_STD), "dataset.align_max_gyro_std"),
             fix_rate_hz=_positive(fx["rate_hz"], "position_fix.rate_hz"),
             horizontal_std=_positive(fx["horizontal_std"], "position_fix.horizontal_std"),
             vertical_std=_positive(fx["vertical_std"], "position_fix.vertical_std"),

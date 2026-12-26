@@ -1,14 +1,14 @@
 # Experiments
 
-Every section except the last is **synthetic**: a simulated trajectory,
+Every section except the last two is **synthetic**: a simulated trajectory,
 simulated IMU readings, and synthetic GNSS-like Cartesian position fixes.
 Those sections are not evidence about real sensors, real GNSS, or real
 flight.
 
-The last section, **"Real IMU data: EuRoC MH_01_easy"**, uses a real
-recorded IMU. Its position fixes are still synthetic (generated from the
-dataset's reference trajectory), and it is evaluated against that
-reference.
+The last two sections, **"Real IMU data: EuRoC MH_01_easy"** and **"Second
+real flight: EuRoC V1_01_easy"**, use a real recorded IMU. Their position
+fixes are still synthetic (generated from the dataset's reference
+trajectory), and they are evaluated against that reference.
 
 ## Scenarios
 
@@ -1060,7 +1060,7 @@ Other measurements:
 **Limits.**
 
 * One sequence; the noise scale was tuned and evaluated on the same data.
-  The next check is a second sequence.
+  The next section checks a second sequence.
 * Fixes are synthetic: white, independent and unbiased. Real GNSS errors
   are correlated in time, and indoor flight has no GNSS at all.
 * The reference is itself an estimate; its biases especially are not ground
@@ -1069,3 +1069,113 @@ Other measurements:
   the bias random walks keep their datasheet values.
 * The heading aid is modelled (reference plus noise), not a real sensor.
 * Gravity is fixed at 9.81 m/s². The value measured here is 9.809.
+
+## Second real flight: EuRoC V1_01_easy
+
+**Question.** Do the settings chosen on MH_01 carry over to a flight they
+were not tuned on?
+
+**Commands.**
+
+```bash
+.venv/bin/python -m aerotrace.experiments.run_euroc --config configs/euroc_v101.yaml --trials 50
+.venv/bin/python -m aerotrace.experiments.euroc_reference_check \
+    --configs configs/euroc_mh01.yaml configs/euroc_v101.yaml --trials 10
+```
+
+**Setup.** The filter section of `configs/euroc_v101.yaml` is identical to
+MH_01's (a test asserts this). V1_01 was recorded with the same ADIS16448,
+in a different room (Vicon Room 1, motion-capture reference instead of a
+laser tracker); the run covers 140 s. Only the dataset section differs:
+
+* **Short, vibrating rest.** The MAV rests only for the first ~3.8 s
+  (reference speed < 2 cm/s), with its motors already running. At rest the
+  accelerometer std is 0.33 m/s² (MH_01: 0.06) and the gyro std 0.013–0.026
+  rad/s (MH_01: 0.003–0.007), above the default stillness limit of 0.02.
+  Alignment uses 0–3.5 s with the limit raised to 0.04 for this window.
+  The vibration is zero-mean: the window's mean gyro (−0.00220, 0.02136,
+  0.07770) rad/s matches the reference gyro bias (−0.00223, 0.02070,
+  0.07635) to 1.5e-3 rad/s.
+
+### Results (measured, 50 seeds; median across seeds)
+
+| Noise × datasheet | Pooled NIS | NEES (9) | in95 | Position RMSE | Tilt RMSE | Heading RMSE | Accel-bias error |
+|---|---|---|---|---|---|---|---|
+| **1 (NIS-tuned)** | **3.01** | 1537 | 0.94 | 1.29 m | 2.62° | 5.7° | 0.43 m/s² |
+| 2 | 2.96 | 968 | 0.95 | 1.28 m | 2.61° | 5.3° | 0.42 m/s² |
+| 4 | 2.89 | 479 | 0.96 | 1.28 m | 2.61° | 4.9° | 0.42 m/s² |
+| 8 (MH_01's choice) | 2.82 | 204 | 0.97 | 1.31 m | 2.60° | 5.2° | 0.42 m/s² |
+| 16 | 2.75 | 80 | 0.97 | 1.36 m | 2.60° | 4.9° | 0.42 m/s² |
+
+IMU-only strapdown from the aligned start: 3.1 m after 10 s, 37 m after
+30 s, 203 m after 60 s.
+
+Position is as good as on MH_01, but attitude NEES is enormous at every
+scale: tilt disagrees with the reference by a nearly constant 2.6°, and the
+accelerometer-bias "error" is 0.42 m/s². These are the same disagreement
+(0.42 / 9.81 ≈ 2.4°), so the question is which side is wrong.
+
+**Which side is wrong.** The accelerometer bias each side reports
+(m/s², end of run, filter at ×8, median of 10 seeds):
+
+| | x | y | z |
+|---|---|---|---|
+| MH_01 reference | −0.025 | 0.136 | 0.076 |
+| MH_01 filter | −0.024 | 0.134 | 0.080 |
+| V1_01 reference | −0.014 | **0.548** | 0.068 |
+| V1_01 filter | −0.024 | **0.132** | 0.086 |
+
+On V1_01 the filter learns the bias that the MH_01 reference reports for the
+same IMU, with σ ≈ 0.02 m/s². Started at the V1_01 reference's 0.548, it is
+pulled back to 0.134 by the flight data. The reference's two gyro biases
+agree across the flights to 1e-3 rad/s; only the accelerometer's y axis
+"jumps" fourfold.
+
+Held-out offset check (`euroc_reference_check`): fit a constant body-frame
+attitude offset between filter and reference on the first half of each run,
+correct the reference by it, score only the second half (10 seeds, median):
+
+| Flight, scale | NEES (9), raw reference | NEES (9), offset-corrected | Tilt, raw → corrected | NEES (6), pos + vel |
+|---|---|---|---|---|
+| MH_01 ×8 | 9.1 | 12.6 | 0.41° → 0.44° | 5.4 |
+| MH_01 ×16 | 5.7 | 7.2 | 0.45° → 0.38° | 4.3 |
+| V1_01 ×1 | 1499 | 145 | 2.45° → 0.77° | 6.3 |
+| V1_01 ×8 | 217 | 21 | 2.43° → 0.68° | 4.3 |
+| V1_01 ×16 | 82 | 9.7 | 2.44° → 0.70° | 3.8 |
+
+### Findings
+
+1. **The V1_01 reference attitude appears offset from the IMU by about
+   2.5°.** Removing a constant offset, fitted on half the flight, cuts tilt
+   error on the other half from 2.4° to 0.7° at every noise scale. On MH_01
+   the same correction does nothing useful: there is no offset to remove.
+   The reference's own batch fit seems to have absorbed the offset into its
+   accelerometer bias (0.55 m/s², against 0.14 for the same IMU on MH_01).
+   This is our inference from the data, not a documented dataset property;
+   an IMU bias change between the recordings cannot be fully ruled out, but
+   the filter's own flight-data estimate argues against it.
+
+2. **Position carries over; it is independent of the attitude question.**
+   With MH_01's settings unchanged (×8), position RMSE is 1.31 m (MH_01:
+   1.35 m), and position + velocity NEES (6 states, no attitude involved) is
+   4.3 against an honest 6: slightly cautious, not overconfident.
+
+3. **The NIS-tuned scale does not carry over.** NIS picks ×1 on V1_01
+   against ×8 on MH_01, although V1_01 vibrates more at rest. Position +
+   velocity NEES agrees with NIS (honest at ×1–×2 on V1_01, ×4–×8 on MH_01).
+   Accuracy hardly depends on the choice (1.28–1.36 m across a 16× range),
+   and NIS moves only from 3.01 to 2.75 across that range: a weak signal, as
+   noted on MH_01.
+
+4. **Attitude honesty on V1_01 cannot be judged cleanly.** Even after the
+   offset correction, attitude NEES only reaches honest at ×16. The fitted
+   offset also absorbs part of the filter's own heading error (heading and
+   body axes mix at this IMU's steep mount), so the corrected numbers are a
+   rough check, not a verdict.
+
+**Limits.**
+
+* Two flights, with the same IMU, both "easy". The reference attitude on
+  V1_01 is suspect, so attitude results there are not comparable to MH_01.
+* The offset check fits an offset from the filter's own output; it is a
+  diagnostic, never fed back into the filter or used to tune it.

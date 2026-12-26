@@ -253,6 +253,25 @@ def test_static_alignment_rejects_motion() -> None:
         static_alignment(f[:, :2], np.zeros((400, 2)))
 
 
+def test_static_alignment_motor_vibration_limit() -> None:
+    """Resting with motors on: zero-mean vibration above the default limit.
+
+    The default limit rejects the window; a raised limit accepts it, and the
+    bias (the mean) is still recovered to its statistical precision.
+    """
+    rng = np.random.default_rng(4)
+    n = 700  # 3.5 s at 200 Hz, as on V1_01_easy
+    f = rotate(quat_conjugate(Q_TRUE), np.array([0.0, 0.0, GRAVITY_MAGNITUDE]))
+    accel = f + rng.normal(0, 0.33, (n, 3))
+    gyro = BG + rng.normal(0, 0.03, (n, 3))
+    with pytest.raises(NotAtRestError):
+        static_alignment(accel, gyro)
+    al = static_alignment(accel, gyro, max_gyro_std=0.04)
+    np.testing.assert_allclose(al.gyro_bias, BG, atol=4 * 0.03 / np.sqrt(n))
+    with pytest.raises(NotAtRestError):  # a raised limit still rejects real rotation
+        static_alignment(accel, BG + rng.normal(0, 0.1, (n, 3)), max_gyro_std=0.04)
+
+
 # ---------------------------------------------------------------------------
 # Scenario construction (information boundary)
 # ---------------------------------------------------------------------------
@@ -311,6 +330,9 @@ def test_scenario_outages_and_window_checks(fixture_dir: Path) -> None:
         moving = dataclasses.replace(seq, imu=dataclasses.replace(
             seq.imu, gyro=seq.imu.gyro + np.random.default_rng(0).normal(0, 0.1, seq.imu.gyro.shape)))
         build_euroc_scenario(moving, cfg)
+    # The configured stillness limit reaches the alignment: raised, it accepts
+    # the same vibrating window (the motors-on case).
+    build_euroc_scenario(moving, dataclasses.replace(cfg, align_max_gyro_std=0.2))
 
 
 def test_euroc_config_validation(tmp_path: Path) -> None:
@@ -330,8 +352,17 @@ def test_euroc_config_validation(tmp_path: Path) -> None:
     p.write_text(yaml.safe_dump(d))
     cfg, fc = load_euroc_config(p)
     assert cfg.path == tmp_path / "data" / "x.zip" and fc.gyro_bias_initial_std == 0.003
+    assert cfg.align_max_gyro_std == 0.02  # default stillness limit
+    bad = copy.deepcopy(d)
+    bad["dataset"]["align_max_gyro_std"] = 0.0
+    with pytest.raises(ConfigError):
+        euroc_config_from_dict(bad, tmp_path)
     for f in ("configs/euroc_mh01.yaml", "configs/euroc_mh01_outage.yaml"):
-        load_euroc_config(REPO / f)
+        assert load_euroc_config(REPO / f)[0].align_max_gyro_std == 0.02
+    v1, v1_filter = load_euroc_config(REPO / "configs/euroc_v101.yaml")
+    assert v1.align_max_gyro_std == 0.04
+    # The second-flight check must use MH_01's filter settings unchanged.
+    assert v1_filter == load_euroc_config(REPO / "configs/euroc_mh01.yaml")[1]
 
 
 def test_eskf_on_fixture_stays_put_and_initial_bias_is_used(fixture_dir: Path) -> None:
@@ -460,3 +491,20 @@ def test_run_euroc_cli_on_fixture(fixture_dir: Path, tmp_path: Path) -> None:
                  "--output", str(out)]) == 0
     for name in ("summary.json", "euroc_tuning.png", "euroc_errors.png", "euroc_overview.png"):
         assert (out / name).is_file(), name
+
+
+def test_reference_check_cli_on_fixture(fixture_dir: Path, tmp_path: Path) -> None:
+    import json
+
+    from aerotrace.experiments.euroc_reference_check import main
+
+    (tmp_path / "configs").mkdir()
+    cfgp = tmp_path / "configs" / "fx.yaml"
+    cfgp.write_text(yaml.safe_dump(_run_cfg_dict(fixture_dir)))
+    out = tmp_path / "out"
+    args = ["--configs", str(cfgp), "--trials", "1", "--scales", "1", "--workers", "1", "--out", str(out)]
+    with pytest.raises(ValueError, match="too short"):  # ~19 s run, default 20 s settling
+        main(args)
+    assert main([*args, "--settle-s", "5"]) == 0
+    res = json.loads((out / "summary.json").read_text())["configs"]["fx"]["by_scale"]["1"]
+    assert np.isfinite(res["nees9_raw"]) and np.isfinite(res["nees9_corrected"])

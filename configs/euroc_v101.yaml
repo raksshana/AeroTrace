@@ -1,0 +1,49 @@
+# EuRoC V1_01_easy: real IMU, synthetic position aiding. A second flight,
+# used to check that the settings chosen on MH_01_easy carry over.
+#
+# Every filter setting below is copied unchanged from configs/euroc_mh01.yaml
+# (datasheet values; the run script scans the same noise scales). Only the
+# dataset section differs. Different room (Vicon motion capture instead of a
+# laser tracker), faster and more agile flight than MH_01.
+#
+# The IMU samples are the real recording. The position fixes are NOT real
+# GNSS: they are the dataset's reference position plus Gaussian noise of the
+# size declared below. The reference trajectory is used only for evaluation.
+#
+# Data: data/raw/euroc/V1_01_easy.zip (see data/README.md for download).
+seed: 20261225
+
+dataset:
+  path: data/raw/euroc/V1_01_easy.zip
+  # The MAV rests only for the first ~3.8 s after the first reference sample
+  # (reference speed < 2 cm/s), with its motors already running: per-axis
+  # gyro std is 0.013-0.026 rad/s, above the default stillness limit of 0.02
+  # (MH_01 rested with 0.003-0.007). The vibration is zero-mean: the window's
+  # mean gyro matches the reference gyro bias to 1.5e-3 rad/s. The limit is
+  # raised for this window only.
+  align_start_s: 0.0
+  align_s: 3.5
+  align_max_gyro_std: 0.04
+  end_s: null            # until the reference ends (about 144 s)
+
+position_fix:            # synthetic, GNSS-like sizes (not real satellite data)
+  rate_hz: 1.0
+  horizontal_std: 1.0
+  vertical_std: 1.5
+
+initial:
+  position_std: 1.0      # m, drawn and declared
+  velocity_std: 0.05     # m/s, declared; the estimate is 0 (at rest)
+  attitude_std: 0.035    # rad (2 deg): heading-aid error, drawn; declared per axis
+
+outages_s: []
+
+filter:                  # identical to configs/euroc_mh01.yaml
+  accel_noise_std: 0.028284      # 2.0e-3 m/s^2/sqrt(Hz) * sqrt(200)
+  gyro_noise_std: 0.0023997      # 1.6968e-4 rad/s/sqrt(Hz) * sqrt(200)
+  accel_bias_rw_std: 3.0e-3      # m/s^3/sqrt(Hz)
+  gyro_bias_rw_std: 1.9393e-5    # rad/s^2/sqrt(Hz)
+  accel_bias_initial_std: 0.2    # m/s^2
+  gyro_bias_initial_std: 0.003   # rad/s
+  horizontal_std: 1.0
+  vertical_std: 1.5

@@ -17,11 +17,12 @@ hosted in the ETH Research Collection (DOI 10.3929/ethz-b-000690084) as one
 archive per environment (`machine_hall.zip` is 12.7 GB and holds all five
 Machine Hall sequences, each as an ASL-format `.zip` plus a ROS `.bag`).
 
-AeroTrace reads one sequence `.zip` in ASL format directly, without
-extracting it. Place it at:
+AeroTrace reads each sequence `.zip` in ASL format directly, without
+extracting it. Place them at:
 
 ```
-data/raw/euroc/MH_01_easy.zip      # 1.57 GB, CRC-32 0xa1c54dd7
+data/raw/euroc/MH_01_easy.zip      # 1.57 GB, CRC-32 0xa1c54dd7  (machine_hall.zip)
+data/raw/euroc/V1_01_easy.zip      # 1.15 GB, CRC-32 0x1abe6a0d  (vicon_room1.zip, 6.0 GB)
 ```
 
 and make it read-only (`chmod a-w`). Only `mav0/imu0/` and
@@ -30,7 +31,7 @@ used.
 
 To get one sequence without downloading the whole 12.7 GB archive: the
 server supports HTTP range requests, so the inner `MH_01_easy.zip` can be
-streamed out of `machine_hall.zip` (read the outer archive's central
+streamed out of its environment archive (read the outer archive's central
 directory, then fetch only that member's byte range and inflate it). Verify
 the CRC-32 above afterwards.
 
