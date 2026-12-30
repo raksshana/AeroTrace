@@ -17,6 +17,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest==9.2.0"]
+# Camera front end (feature detection and tracking). The camera geometry in
+# aerotrace.vision.camera is pure NumPy and does not need it.
+vision = ["opencv-python-headless==5.1.0.95"]
 
 [tool.setuptools.packages.find]
 where = ["python"]

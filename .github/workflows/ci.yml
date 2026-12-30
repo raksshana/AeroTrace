@@ -18,7 +18,7 @@ jobs:
       - name: Install Python package
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
+          python -m pip install -e ".[dev,vision]"
 
       - name: Configure C++ (CMake fetches pinned Eigen and GoogleTest)
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

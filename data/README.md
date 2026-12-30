@@ -25,9 +25,9 @@ data/raw/euroc/MH_01_easy.zip      # 1.57 GB, CRC-32 0xa1c54dd7  (machine_hall.z
 data/raw/euroc/V1_01_easy.zip      # 1.15 GB, CRC-32 0x1abe6a0d  (vicon_room1.zip, 6.0 GB)
 ```
 
-and make it read-only (`chmod a-w`). Only `mav0/imu0/` and
-`mav0/state_groundtruth_estimate0/` are used; the camera images are not yet
-used.
+and make them read-only (`chmod a-w`). `mav0/imu0/`,
+`mav0/state_groundtruth_estimate0/` and `mav0/cam0/`, `mav0/cam1/` (stereo
+images, read straight from the zip) are used.
 
 To get one sequence without downloading the whole 12.7 GB archive: the
 server supports HTTP range requests, so the inner `MH_01_easy.zip` can be

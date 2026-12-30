@@ -1,4 +1,4 @@
-"""Loader for the EuRoC MAV dataset (ASL format), IMU and reference only.
+"""Loader for the EuRoC MAV dataset (ASL format): IMU, reference and cameras.
 
 Source: ETH Zurich, "The EuRoC micro aerial vehicle datasets", Burri et al.,
 IJRR 2016; https://projects.asl.ethz.ch/datasets/euroc-mav/ . A sequence is
@@ -10,6 +10,9 @@ Files used:
 * ``mav0/imu0/data.csv``: ADIS16448 at 200 Hz. Columns: timestamp [ns],
   ``w_RS_S`` (rad/s), ``a_RS_S`` (m/s^2), in the IMU frame S.
 * ``mav0/imu0/sensor.yaml``: noise densities and ``T_BS`` (IMU -> body).
+* ``mav0/cam{0,1}/``: stereo greyscale images (752 x 480 PNG, 20 Hz) with
+  ``sensor.yaml`` (pinhole intrinsics, radial-tangential distortion,
+  ``T_BS`` camera -> body). Image timestamps coincide with IMU samples.
 * ``mav0/state_groundtruth_estimate0/data.csv``: the dataset's reference,
   an offline batch fusion of laser-tracker (Leica) or motion-capture
   positions with the IMU. Columns: timestamp, ``p_RS_R``, ``q_RS``
@@ -44,6 +47,7 @@ import yaml
 
 from aerotrace.types import FloatArray, IntArray
 from aerotrace.types3d import ImuStream3D, ReferenceTrajectory3D
+from aerotrace.vision.camera import CameraCalibration, PinholeRadTan
 
 IMU_CSV = "mav0/imu0/data.csv"
 IMU_YAML = "mav0/imu0/sensor.yaml"
@@ -102,6 +106,10 @@ class EurocSequence:
     imu_noise: ImuNoiseSpec
 
 
+def _camera_csv(name: str) -> str:
+    return f"mav0/{name}/data.csv"
+
+
 class _Source:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -109,13 +117,16 @@ class _Source:
         if self.zip is None and not (path / "mav0").is_dir():
             raise FileNotFoundError(f"{path}: expected a EuRoC .zip or a folder containing mav0/")
 
-    def read(self, name: str) -> str:
+    def read_bytes(self, name: str) -> bytes:
         try:
             if self.zip is not None:
-                return self.zip.read(name).decode("utf-8")
-            return (self.path / name).read_text(encoding="utf-8")
+                return self.zip.read(name)
+            return (self.path / name).read_bytes()
         except (KeyError, FileNotFoundError) as exc:
             raise EurocFormatError(f"{self.path}: missing {name}") from exc
+
+    def read(self, name: str) -> str:
+        return self.read_bytes(name).decode("utf-8")
 
 
 def _parse_csv(text: str, ncols: int, name: str) -> tuple[IntArray, FloatArray]:
@@ -213,3 +224,59 @@ def resample_reference(ref: RawReference, t_ns: IntArray) -> ReferenceTrajectory
         orientation=_slerp(ref.orientation[j], ref.orientation[j + 1], a),
         accel_bias=lin(ref.accel_bias), gyro_bias=lin(ref.gyro_bias),
     )
+
+
+def _parse_camera_yaml(yaml_text: str, name: str) -> CameraCalibration:
+    doc = yaml.safe_load(yaml_text)
+    if doc.get("camera_model") != "pinhole" or doc.get("distortion_model") != "radial-tangential":
+        raise EurocFormatError(f"{name}: only pinhole + radial-tangential cameras are supported")
+    fx, fy, cx, cy = (float(v) for v in doc["intrinsics"])
+    k1, k2, p1, p2 = (float(v) for v in doc["distortion_coefficients"])
+    w, h = (int(v) for v in doc["resolution"])
+    T = np.array(doc["T_BS"]["data"], dtype=np.float64).reshape(4, 4)
+    R = T[:3, :3]
+    if not np.allclose(T[3], [0.0, 0.0, 0.0, 1.0]) or abs(np.linalg.det(R) - 1.0) > 1e-6 \
+            or not np.allclose(R.T @ R, np.eye(3), atol=1e-6):
+        raise EurocFormatError(f"{name}: T_BS is not a rigid transform")
+    # Stored with ~12 digits; project onto SO(3) so later products stay orthonormal.
+    U, _, Vt = np.linalg.svd(R)
+    return CameraCalibration(
+        name=name.split("/")[1], intrinsics=PinholeRadTan(fx, fy, cx, cy, k1, k2, p1, p2, w, h),
+        R_BC=U @ Vt, p_BC=T[:3, 3].copy(), rate_hz=float(doc["rate_hz"]))
+
+
+@dataclass(frozen=True)
+class EurocCamera:
+    """One camera of a sequence: calibration, image timestamps, and a PNG reader.
+
+    ``read_png(i)`` returns the raw bytes of image ``i``; decoding needs an
+    image library (see :mod:`aerotrace.vision.tracking`).
+    """
+
+    calibration: CameraCalibration
+    t_ns: IntArray
+    _source: _Source
+    _files: tuple[str, ...]
+
+    def __len__(self) -> int:
+        return int(self.t_ns.size)
+
+    def read_png(self, i: int) -> bytes:
+        return self._source.read_bytes(self._files[i])
+
+
+def load_euroc_camera(path: str | Path, name: str = "cam0") -> EurocCamera:
+    """Load one camera's calibration and image index (images are read lazily)."""
+    if name not in ("cam0", "cam1"):
+        raise ValueError("name must be 'cam0' or 'cam1'")
+    src = _Source(Path(path))
+    calib = _parse_camera_yaml(src.read(f"mav0/{name}/sensor.yaml"), f"mav0/{name}/sensor.yaml")
+    text = src.read(_camera_csv(name))
+    rows = [ln.split(",") for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    if not rows or any(len(r) != 2 for r in rows):
+        raise EurocFormatError(f"{_camera_csv(name)}: every row must be 'timestamp,filename'")
+    t = np.array([int(r[0]) for r in rows], dtype=np.int64)
+    if np.any(np.diff(t) <= 0):
+        raise EurocFormatError(f"{_camera_csv(name)}: timestamps must be strictly increasing")
+    files = tuple(f"mav0/{name}/data/{r[1].strip()}" for r in rows)
+    return EurocCamera(calibration=calib, t_ns=t, _source=src, _files=files)

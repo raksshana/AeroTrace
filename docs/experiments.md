@@ -1,14 +1,15 @@
 # Experiments
 
-Every section except the last two is **synthetic**: a simulated trajectory,
-simulated IMU readings, and synthetic GNSS-like Cartesian position fixes.
-Those sections are not evidence about real sensors, real GNSS, or real
-flight.
+Every section up to and including "3D outlier gating" is **synthetic**: a
+simulated trajectory, simulated IMU readings, and synthetic GNSS-like
+Cartesian position fixes. Those sections are not evidence about real
+sensors, real GNSS, or real flight.
 
-The last two sections, **"Real IMU data: EuRoC MH_01_easy"** and **"Second
-real flight: EuRoC V1_01_easy"**, use a real recorded IMU. Their position
-fixes are still synthetic (generated from the dataset's reference
-trajectory), and they are evaluated against that reference.
+The last three sections use real EuRoC recordings. **"Real IMU data: EuRoC
+MH_01_easy"** and **"Second real flight: EuRoC V1_01_easy"** use the real
+IMU; their position fixes are still synthetic (generated from the dataset's
+reference trajectory), and they are evaluated against that reference.
+**"Camera geometry check"** uses the real images and no filter.
 
 ## Scenarios
 
@@ -1153,7 +1154,9 @@ correct the reference by it, score only the second half (10 seeds, median):
    accelerometer bias (0.55 m/s², against 0.14 for the same IMU on MH_01).
    This is our inference from the data, not a documented dataset property;
    an IMU bias change between the recordings cannot be fully ruled out, but
-   the filter's own flight-data estimate argues against it.
+   the filter's own flight-data estimate argues against it. The camera images,
+   checked without any filter, independently confirm that V1_01's reference
+   attitude is off but disagree on its size (see "Camera geometry check").
 
 2. **Position carries over; it is independent of the attitude question.**
    With MH_01's settings unchanged (×8), position RMSE is 1.31 m (MH_01:
@@ -1179,3 +1182,105 @@ correct the reference by it, score only the second half (10 seeds, median):
   V1_01 is suspect, so attitude results there are not comparable to MH_01.
 * The offset check fits an offset from the filter's own output; it is a
   diagnostic, never fed back into the filter or used to tune it.
+
+## Camera geometry check
+
+**Question.** Before camera measurements go into a filter: are the camera
+model, the calibration and the image timing right? And can the images say
+anything, independently of the filter, about the V1_01 reference attitude?
+
+**Command** (needs the `vision` extra, OpenCV):
+
+```bash
+.venv/bin/python -m aerotrace.experiments.camera_check \
+    --data data/raw/euroc/MH_01_easy.zip data/raw/euroc/V1_01_easy.zip
+.venv/bin/python -m aerotrace.experiments.euroc_reference_check \
+    --configs configs/euroc_mh01.yaml configs/euroc_v101.yaml --trials 10 \
+    --camera-check results/camera_check/summary.json
+```
+
+**Setup** (math in `estimation_math.md` §19).
+
+* **Images:** EuRoC stereo pair, 752 × 480 greyscale at 20 Hz, timestamps
+  identical between the cameras and equal to IMU sample times. The two
+  flights' camera (and IMU) `sensor.yaml` files are byte-identical.
+* **Camera model:** pinhole with radial-tangential distortion, in NumPy.
+  It matches OpenCV's `projectPoints` to 2e-13 px.
+* **Tracking** (images only): about 150 Shi-Tomasi corners per frame,
+  followed by pyramidal Lucas-Kanade flow, kept only if tracking back
+  lands within 0.5 px of the start. Left/right matches use the same flow.
+* **Checks** (epipolar Sampson distance, in pixels):
+  * stereo matches against the calibrated extrinsics alone (every 20th
+    frame);
+  * tracks 5 frames (0.25 s) apart, against camera poses built from the
+    reference trajectory and the extrinsics; pairs with < 5 cm of camera
+    translation skipped;
+  * the same with the reference clock shifted by −20…+20 ms;
+  * controls: extrinsic rotation replaced by identity, or inverted;
+  * the constant body-frame attitude offset of the reference that best
+    explains the camera motion (robust cost: mean of min(d, 2 px)).
+
+### Results (measured; per-feature errors, median)
+
+| | MH_01_easy | V1_01_easy |
+|---|---|---|
+| Frames / frame pairs used | 3637 / 1816 | 2870 / 1430 |
+| Stereo (calibration only) | **0.088 px** (p90 0.44, 96 % < 1 px) | **0.107 px** (p90 0.54, 95 % < 1 px) |
+| Temporal (reference poses) | **0.185 px** (p90 0.84, 92 % < 1 px) | 0.945 px (p90 2.44, 53 % < 1 px) |
+| Clock shift at the minimum | +0.15 ms | +0.15 ms |
+| ±10 ms / ±20 ms clock shift | 0.43–0.45 / 0.74–0.77 px | 1.02–1.04 / 1.24–1.25 px |
+| Control: extrinsic rotation = identity | 11.2 px | 17.0 px |
+| Control: extrinsic inverted | 10.7 px | 15.8 px |
+| Best constant reference-attitude offset | 0.11° | **3.64°** (2.95°, −0.20°, −2.13° about body x, y, z) |
+| Temporal after removing it | 0.185 px | 0.533 px |
+
+The V1_01 offset splits into about 1.0° of tilt and 3.5° about
+world-vertical (heading). The offset the filter implies (previous section,
+×8) is about 2.7° of tilt and 0.1° of heading.
+
+Filter scored against the reference corrected by the **camera-measured**
+offset (second half of each run, 10 seeds, median; no filter output is used
+to make this correction):
+
+| Flight, scale | NEES (9): raw → camera-corrected | Tilt RMSE: raw → camera-corrected |
+|---|---|---|
+| MH_01 ×8 | 9.1 → 9.3 | 0.41° → 0.40° |
+| V1_01 ×8 | 217 → 82 | 2.43° → 1.50° |
+| V1_01 ×16 | 82 → 32 | 2.44° → 1.51° |
+
+### Findings
+
+1. **The camera model, calibration and timing are right.** Stereo matches
+   fit the calibration to 0.09–0.11 px, and on MH_01 tracks fit the
+   reference motion to 0.19 px. The best clock shift is +0.15 ms on both
+   flights (one image interval is 50 ms), so no time offset needs
+   estimating. Deliberately wrong extrinsics give errors 60× larger, so the
+   check is sensitive.
+
+2. **The images independently confirm a V1_01 reference-attitude error.**
+   With the same, byte-identical camera calibration, MH_01 needs no
+   correction (0.11°) while V1_01 needs 3.6°. A camera-extrinsic error
+   would affect both flights equally, so the error is in V1_01's reference.
+   Correcting the reference by the camera's offset alone, with nothing
+   taken from the filter, cuts the filter's V1_01 tilt error from 2.4° to
+   1.5° and changes nothing on MH_01.
+
+3. **The two methods disagree on the size and direction of that error.**
+   The filter (through gravity and the accelerometer) sees about 2.7° of
+   tilt; the camera sees about 1.0° of tilt plus 3.5° of heading. And even
+   after the camera's correction, V1_01's temporal error (0.53 px) stays
+   3× MH_01's (0.19 px). A constant offset does not fully describe the
+   V1_01 reference error; it may vary over the flight. In an exploratory
+   run (not part of the scripts), adding a constant lever arm between the
+   reference point and the IMU to the fit left it unchanged (0.532 px).
+
+**Limits.**
+
+* The fitted offsets are diagnostics of the dataset's reference, never fed
+  to an estimator.
+* The temporal check is blind to errors along each point's epipolar line
+  and to the overall scale of the translation.
+* V1_01's motion is faster than MH_01's, so some of its larger temporal
+  error may be tracking (motion blur), although its stereo error is only
+  slightly larger (0.107 vs 0.088 px).
+

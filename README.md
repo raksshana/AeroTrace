@@ -71,6 +71,7 @@ copes *and stays honest*:
 | 3D filter | orientation is nonlinear | error-state Kalman filter (ESKF), 15 error states | position 2.2 m, tilt 0.33°, heading 2.3°, honest (NEES 15.2 vs 15); IMU-only: 2.6 km |
 | 3D robustness | outliers and lockout in 3D | χ² gate + "suspend the gate" lockout recovery; Huber down-weighting | lockout on burst stress tests: up to 43 % → 0 % (both); the 2D-style reset made it worse (59 %); with frequent outliers suspend is more accurate, Huber has smaller worst cases; neither fully restores honesty |
 | Real IMU data | real sensors are noisier than their datasheet and biased | EuRoC loader, start-up alignment, noise tuning by NIS | real drone IMU + 1 m synthetic fixes: 1.35 m position error (fixes alone: 2.1 m); NIS-tuned filter honest against the reference (NEES 8.3 vs 9); learns the real gyro and accel biases; IMU alone drifts 21 m in 30 s. Second flight with the same settings: 1.31 m, position honest; its reference attitude appears offset by about 2.5° |
+| Camera check | cameras need exact calibration and timing before a filter can use them | camera model with lens distortion (NumPy), EuRoC camera loader, corner tracking (OpenCV), epipolar geometry check | stereo matches fit the calibration to 0.09 px; tracks over 0.25 s fit the reference motion to 0.19 px; clocks agree to 0.2 ms; independently confirms the second flight's reference attitude is off |
 | C++ port | flight software is C++ | 2D filters in C++17 / Eigen | matches Python to ~1e-13 m |
 
 ## Quick start
@@ -80,6 +81,7 @@ copes *and stays honest*:
 ```bash
 python3.12 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
+.venv/bin/pip install -e ".[dev,vision]"   # optional: OpenCV, for the camera experiments
 ```
 
 **2. Run the tests:**
@@ -148,6 +150,8 @@ estimator being compared.
 # Second flight, same filter settings; then the reference-attitude check
 .venv/bin/python -m aerotrace.experiments.run_euroc --config configs/euroc_v101.yaml --trials 50
 .venv/bin/python -m aerotrace.experiments.euroc_reference_check --configs configs/euroc_mh01.yaml configs/euroc_v101.yaml --trials 10
+# Camera geometry check: calibration, timing and reference poses (needs the vision extra)
+.venv/bin/python -m aerotrace.experiments.camera_check --data data/raw/euroc/MH_01_easy.zip data/raw/euroc/V1_01_easy.zip
 ```
 
 **C++** (2D filters; needs CMake and Ninja; Eigen and GoogleTest are fetched at pinned versions)
@@ -169,6 +173,7 @@ samples, GPS fixes, initial estimate).
 |---|---|
 | `python/aerotrace/simulation/` | the "true" flight (2D and 3D) and fake sensors: accelerometer, gyroscope, GPS, outages, outliers, stress bursts |
 | `python/aerotrace/datasets/` | real recordings: the EuRoC loader (frames checked at the boundary) and synthetic position aiding on real data |
+| `python/aerotrace/vision/` | camera model with lens distortion (pure NumPy) and the corner tracker (OpenCV) |
 | `python/aerotrace/geometry/` | 3D rotation math (quaternions); conventions in `docs/estimation_math.md` §14 |
 | `python/aerotrace/estimation/` | the estimators: dead reckoning, 2D Kalman filters (plain, bias-estimating, gated, robust), 3D strapdown, 3D error-state Kalman filter, start-up alignment |
 | `python/aerotrace/evaluation/` | scoring against the truth: RMSE, drift, NEES, tilt and heading error |
@@ -215,6 +220,7 @@ samples, GPS fixes, initial estimate).
 | **RMSE** | Root-mean-square error: typical size of the error |
 | **NEES / NIS** | Honesty scores. Error (or innovation) measured in units of the filter's own uncertainty. Honest value = number of dimensions |
 | **Tilt / heading** | Roll and pitch error / yaw (compass direction) error |
+| **Epipolar constraint** | A point seen from two camera positions must appear on a specific line in the second image; how far it misses (in pixels) tests calibration, timing and poses |
 | **Static alignment** | At start-up, while still: gravity gives tilt, and the average gyro reading gives its bias |
 
 ## Limits (read before quoting results)
@@ -239,8 +245,10 @@ samples, GPS fixes, initial estimate).
 ## Next steps
 
 * Try the harder EuRoC flights (medium, difficult) with the same settings.
-* Use the EuRoC **camera images** as an additional sensor (visual-inertial
-  aiding), which also makes heading observable without a magnetometer.
+* Feed the tracked camera features into the filter (**MSCKF**,
+  visual-inertial aiding). This replaces the synthetic position fixes with
+  a real sensor and makes heading observable without a magnetometer. The
+  camera model, tracker and geometry check are done.
 * Port the 3D filter to **C++**.
 * Compare a **learned sensor-reliability model** against the classical
   gating and recovery baseline built here.

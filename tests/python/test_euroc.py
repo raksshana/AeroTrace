@@ -508,3 +508,12 @@ def test_reference_check_cli_on_fixture(fixture_dir: Path, tmp_path: Path) -> No
     assert main([*args, "--settle-s", "5"]) == 0
     res = json.loads((out / "summary.json").read_text())["configs"]["fx"]["by_scale"]["1"]
     assert np.isfinite(res["nees9_raw"]) and np.isfinite(res["nees9_corrected"])
+    # Camera-measured offset: a zero offset must reproduce the raw score exactly.
+    cam = tmp_path / "cam.json"
+    cam.write_text(json.dumps({"sequences": {fixture_dir.name: {"body_offset_deg": [0.0, 0.0, 0.0]}}}))
+    assert main([*args, "--settle-s", "5", "--camera-check", str(cam)]) == 0
+    res = json.loads((out / "summary.json").read_text())["configs"]["fx"]["by_scale"]["1"]
+    assert res["nees9_camera_corrected"] == pytest.approx(res["nees9_raw"], rel=1e-12)
+    cam.write_text(json.dumps({"sequences": {"OTHER": {"body_offset_deg": [0.0, 0.0, 0.0]}}}))
+    with pytest.raises(ValueError, match="no camera offset"):
+        main([*args, "--settle-s", "5", "--camera-check", str(cam)])

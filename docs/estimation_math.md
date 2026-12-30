@@ -1001,3 +1001,95 @@ so no interpolation spans more than 5 ms. The fixes are generated from the
 reference, but their errors are independent of it. The estimator never sees
 the reference itself, only these noisy samples.
 
+
+## 19. Camera model and epipolar geometry
+
+### Pinhole camera with radial-tangential distortion
+
+Camera frame: x right, y down, z forward. A point `X_C = (X, Y, Z)` with
+`Z > 0` has normalized coordinates `x = X/Z`, `y = Y/Z`. The lens bends
+rays; EuRoC (and OpenCV) model that on the normalized plane:
+
+```
+r² = x² + y²
+x_d = x (1 + k₁r² + k₂r⁴) + 2p₁xy + p₂(r² + 2x²)
+y_d = y (1 + k₁r² + k₂r⁴) + p₁(r² + 2y²) + 2p₂xy
+u = f_x x_d + c_x,    v = f_y y_d + c_y
+```
+
+`k₁ < 0` is barrel distortion (EuRoC: k₁ = −0.283, so straight lines bow
+outwards near the edges). Going back from a pixel to a ray needs the inverse
+of the distortion, which has no closed form. It is found by Newton's method
+on the 2×2 system `d(x) = x_d`, starting from `x = x_d`, with the analytic
+Jacobian of `d`. A result is accepted only if re-distorting it reproduces
+`x_d` to 1e-10 and the mapping there is orientation-preserving (positive
+Jacobian determinant and radial factor). The second condition rejects
+mirrored solutions beyond a "fold", where a strongly negative `k₁` makes
+the distorted radius decrease with `r`. The EuRoC coefficients have no
+fold: `1 + 3k₁r² + 5k₂r⁴` has no real root.
+
+### Camera on the vehicle
+
+`T_BS` in each camera's `sensor.yaml` maps camera coordinates into the body
+(IMU) frame: `x_B = R_BC x_C + p_BC`. With a body pose `(R_WB, p_WB)` from the
+reference, the camera pose is
+
+```
+R_WC = R_WB R_BC,     p_WC = p_WB + R_WB p_BC
+```
+
+### Epipolar constraint
+
+Seen from two camera poses 1 and 2, with pose 1 expressed in pose 2 as
+`x_C2 = R x_C1 + t` (`R = R_WC2ᵀ R_WC1`, `t = R_WC2ᵀ (p_WC1 − p_WC2)`), a
+static point's homogeneous rays `f₁ = (x₁, y₁, 1)`, `f₂` satisfy
+
+```
+f₂ᵀ E f₁ = 0,     E = [t]ₓ R
+```
+
+Reason: `Z₂ f₂ = R Z₁ f₁ + t`. Take the cross product with `t` and then the
+dot product with `f₂`; the `t` term and the left side vanish. Geometrically,
+the point in image 2 must lie on the line where the plane through both
+camera centres and the point cuts image 2 (the epipolar line).
+
+The constraint says nothing about where along that line the point lies, and
+with `t = 0` (rotation only) `E = 0` and it says nothing at all. Pairs with
+less than 5 cm of camera translation are skipped.
+
+### Sampson distance
+
+`f₂ᵀ E f₁` has no useful unit. The Sampson distance is its first-order
+conversion into image distance:
+
+```
+d = |f₂ᵀ E f₁| / √((E f₁)₁² + (E f₁)₂² + (Eᵀ f₂)₁² + (Eᵀ f₂)₂²)
+```
+
+It is approximately the total distance the two image points must move,
+perpendicular to their epipolar lines, to satisfy the constraint exactly.
+Multiplied by the focal length it is in pixels. Example: for a pure
+sideways translation `t = (1, 0, 0)` and `R = I`, the constraint is
+`y₁ = y₂` and `d = |y₁ − y₂| / √2`.
+
+### What the check tests, and what it cannot
+
+The error is near zero only if the intrinsics, the distortion, the
+extrinsics, the reference poses, the clock alignment and the tracks are
+all right. So:
+
+* **Stereo** (`cam0` vs `cam1` at the same instant) uses `R_BC`, `p_BC` of
+  both cameras and nothing else: a calibration check.
+* **Temporal** (one camera, frames 0.25 s apart) adds the reference poses
+  and their timing. Shifting the reference clock by `Δ` adds an error that
+  grows with `|Δ|`; the minimum over `Δ` estimates the residual clock
+  offset.
+* **Body-attitude offset.** If the reference attitude carries a constant
+  body-frame error, `q_ref = q_true ⊗ Exp(−δ)`, the `δ` that minimizes the
+  (robust) error estimates it. Only `R_ref Exp(δ) R_BC` enters, so a
+  reference offset and an extrinsic error look the same within one flight;
+  two flights that share one byte-identical camera calibration separate
+  them.
+
+The fit minimizes the mean of `min(d, 2 px)` (so wrong tracks count, but
+boundedly) by coordinate descent over the three components of `δ`.
