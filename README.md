@@ -9,7 +9,8 @@ so every claim about accuracy and honesty is *measured*, not assumed.
 
 > **Status:** 2D and 3D estimators working on synthetic data, and the 3D
 > filter running on **two real recorded drone flights** (EuRoC MH_01_easy
-> and V1_01_easy, with synthetic position fixes). Measured results and their limits are in
+> and V1_01_easy): with synthetic position fixes, and with the real camera
+> and no position fixes at all (MSCKF). Measured results and their limits are in
 > [`docs/experiments.md`](docs/experiments.md).
 
 ---
@@ -72,6 +73,8 @@ copes *and stays honest*:
 | 3D robustness | outliers and lockout in 3D | χ² gate + "suspend the gate" lockout recovery; Huber down-weighting | lockout on burst stress tests: up to 43 % → 0 % (both); the 2D-style reset made it worse (59 %); with frequent outliers suspend is more accurate, Huber has smaller worst cases; neither fully restores honesty |
 | Real IMU data | real sensors are noisier than their datasheet and biased | EuRoC loader, start-up alignment, noise tuning by NIS | real drone IMU + 1 m synthetic fixes: 1.35 m position error (fixes alone: 2.1 m); NIS-tuned filter honest against the reference (NEES 8.3 vs 9); learns the real gyro and accel biases; IMU alone drifts 21 m in 30 s. Second flight with the same settings: 1.31 m, position honest; its reference attitude appears offset by about 2.5° |
 | Camera check | cameras need exact calibration and timing before a filter can use them | camera model with lens distortion (NumPy), EuRoC camera loader, corner tracking (OpenCV), epipolar geometry check | stereo matches fit the calibration to 0.09 px; tracks over 0.25 s fit the reference motion to 0.19 px; clocks agree to 0.2 ms; independently confirms the second flight's reference attitude is off |
+| Camera aiding (simulated) | no GPS at all; only an IMU and a camera | MSCKF: a sliding window of past poses, corrected by how tracked image points move; simulated camera and landmarks | no position fixes: 0.75 m position error over 614 m (IMU alone: 6 km), and honest (NEES 2.9 / 2.8 / 2.7 vs 3 for position / velocity / attitude; camera NIS 1.005 vs 1); a 3° camera-mounting error goes undetected by the filter |
+| Camera aiding (real) | the same on real recordings | MSCKF on the real IMU and images, detection of standing still from the images | no position fixes: 0.2–0.6 m position error on both flights (IMU alone: 2–5 km); heading still drifts 4–10° and the filter is overconfident about it |
 | C++ port | flight software is C++ | 2D filters in C++17 / Eigen | matches Python to ~1e-13 m |
 
 ## Quick start
@@ -152,6 +155,14 @@ estimator being compared.
 .venv/bin/python -m aerotrace.experiments.euroc_reference_check --configs configs/euroc_mh01.yaml configs/euroc_v101.yaml --trials 10
 # Camera geometry check: calibration, timing and reference poses (needs the vision extra)
 .venv/bin/python -m aerotrace.experiments.camera_check --data data/raw/euroc/MH_01_easy.zip data/raw/euroc/V1_01_easy.zip
+# MSCKF: real IMU + real camera, no position fixes (needs the vision extra)
+.venv/bin/python -m aerotrace.experiments.run_msckf_euroc --config configs/msckf_euroc.yaml --trials 10
+```
+
+**Camera aiding, simulated** (IMU + simulated camera, no position fixes)
+
+```bash
+.venv/bin/python -m aerotrace.experiments.run_msckf_sim --config configs/msckf_sim.yaml --trials 50
 ```
 
 **C++** (2D filters; needs CMake and Ninja; Eigen and GoogleTest are fetched at pinned versions)
@@ -171,11 +182,11 @@ samples, GPS fixes, initial estimate).
 
 | Path | What is in it |
 |---|---|
-| `python/aerotrace/simulation/` | the "true" flight (2D and 3D) and fake sensors: accelerometer, gyroscope, GPS, outages, outliers, stress bursts |
+| `python/aerotrace/simulation/` | the "true" flight (2D and 3D) and fake sensors: accelerometer, gyroscope, GPS, camera with landmarks, outages, outliers, stress bursts |
 | `python/aerotrace/datasets/` | real recordings: the EuRoC loader (frames checked at the boundary) and synthetic position aiding on real data |
 | `python/aerotrace/vision/` | camera model with lens distortion (pure NumPy) and the corner tracker (OpenCV) |
 | `python/aerotrace/geometry/` | 3D rotation math (quaternions); conventions in `docs/estimation_math.md` §14 |
-| `python/aerotrace/estimation/` | the estimators: dead reckoning, 2D Kalman filters (plain, bias-estimating, gated, robust), 3D strapdown, 3D error-state Kalman filter, start-up alignment |
+| `python/aerotrace/estimation/` | the estimators: dead reckoning, 2D Kalman filters (plain, bias-estimating, gated, robust), 3D strapdown, 3D error-state Kalman filter, MSCKF (camera aiding), start-up alignment |
 | `python/aerotrace/evaluation/` | scoring against the truth: RMSE, drift, NEES, tilt and heading error |
 | `python/aerotrace/visualization/` | plots (presentation only) |
 | `python/aerotrace/experiments/` | command-line experiments: simulate → estimate → evaluate → plot |
@@ -221,6 +232,8 @@ samples, GPS fixes, initial estimate).
 | **NEES / NIS** | Honesty scores. Error (or innovation) measured in units of the filter's own uncertainty. Honest value = number of dimensions |
 | **Tilt / heading** | Roll and pitch error / yaw (compass direction) error |
 | **Epipolar constraint** | A point seen from two camera positions must appear on a specific line in the second image; how far it misses (in pixels) tests calibration, timing and poses |
+| **MSCKF** | Multi-State Constraint Kalman Filter: keeps recent camera poses in the state; each tracked point must be explainable by one fixed 3D position, which corrects those poses |
+| **Zero-velocity update** | When the vehicle is detected to be standing still, the filter is told "velocity = 0" |
 | **Static alignment** | At start-up, while still: gravity gives tilt, and the average gyro reading gives its bias |
 
 ## Limits (read before quoting results)
@@ -238,17 +251,18 @@ samples, GPS fixes, initial estimate).
 * The simulated motion is smooth; there is no vibration, Earth rotation or
   gravity variation. Synthetic experiments use *matched* filters that know
   the true noise levels.
-* Heading is only observable while the vehicle accelerates or turns. There
-  is no magnetometer; heading will come from motion and, later, a camera.
+* Heading is only observable while the vehicle accelerates or turns, and
+  only with position fixes. There is no magnetometer, and a camera cannot
+  observe heading either: with camera aiding alone it drifts.
+* Camera aiding uses the dataset's camera calibration as given; the filter
+  cannot detect an error in it (measured in simulation).
 * The C++ port covers the 2D filters only.
 
 ## Next steps
 
 * Try the harder EuRoC flights (medium, difficult) with the same settings.
-* Feed the tracked camera features into the filter (**MSCKF**,
-  visual-inertial aiding). This replaces the synthetic position fixes with
-  a real sensor and makes heading observable without a magnetometer. The
-  camera model, tracker and geometry check are done.
+* Make the MSCKF honest about heading ("first-estimates Jacobians"), and
+  use both cameras (stereo).
 * Port the 3D filter to **C++**.
 * Compare a **learned sensor-reliability model** against the classical
   gating and recovery baseline built here.

@@ -1093,3 +1093,146 @@ all right. So:
 
 The fit minimizes the mean of `min(d, 2 px)` (so wrong tracks count, but
 boundedly) by coordinate descent over the three components of `δ`.
+
+## 20. MSCKF: camera features as filter measurements
+
+Implemented in `estimation/msckf.py`, after Mourikis & Roumeliotis, "A
+Multi-State Constraint Kalman Filter for Vision-aided Inertial Navigation"
+(ICRA 2007). It adds camera updates to the 15-state error-state filter of
+§16, which is unchanged for the IMU.
+
+### State: the IMU state plus a window of past poses
+
+```
+x = (p, v, q, b_a, b_g,  (p₁, q₁), …, (p_N, q_N))
+δx = (δp, δv, δθ, δb_a, δb_g,  (δp₁, δθ₁), …, (δp_N, δθ_N))      15 + 6N numbers
+```
+
+Each `(pᵢ, qᵢ)` is a **clone**: a copy of the body pose at a recent image
+time, with the same error definition as the IMU pose (`p_true = p + δp`,
+`q_true = q ⊗ Exp(δθ)`, δθ in the body frame). Clones do not move, so
+during prediction
+
+```
+P_II ← F P_II Fᵀ + Q        (the IMU block, as in §16)
+P_IC ← F P_IC               (IMU-clone cross-covariance)
+P_CC unchanged
+```
+
+**New image.** The current pose is cloned. With `J` (6 × dim) selecting
+`(δp, δθ)` from the error state,
+
+```
+P ← [ P     P Jᵀ  ]
+    [ J P   J P Jᵀ ]
+```
+
+so the new clone starts fully correlated with the current IMU pose.
+
+### One feature: residual and Jacobians
+
+A static point `p_f` (world) seen by clone `i` at undistorted normalized
+coordinates `zᵢ` (§19). With the clone's body pose `(R, p)`, the camera
+extrinsics `(R_BC, p_BC)` and
+
+```
+u   = Rᵀ (p_f − p)                 point in the body frame
+p_C = R_BCᵀ (u − p_BC) = (X, Y, Z)  point in the camera frame
+h   = (X/Z, Y/Z)
+```
+
+the residual is `rᵢ = zᵢ − h`. Perturbing the clone, `R → R Exp(δθ)` gives
+`Rᵀ → (I − [δθ]×) Rᵀ`, so `u → u − Rᵀ δp + [u]× δθ`. With
+`J_h = (1/Z) [[1, 0, −X/Z], [0, 1, −Y/Z]]`:
+
+```
+∂h/∂δp   = −J_h R_BCᵀ Rᵀ
+∂h/∂δθ   =  J_h R_BCᵀ [u]×
+∂h/∂p_f  =  J_h R_BCᵀ Rᵀ
+```
+
+(checked against central differences in `tests/python/test_msckf.py`).
+
+`p_f` is found by **triangulation** from the current clone estimates: a
+linear start (the point closest to all viewing rays, solving
+`Σ (I − d dᵀ)(p − c) = 0` for rays `d` from camera centres `c`), then
+Gauss-Newton on the reprojection error. A feature is skipped if the angle
+between its rays (camera rotation removed) is below 1°, or any depth is
+outside [0.2, 200] m: its depth is then too uncertain to linearize around.
+
+### Removing the feature from the residual (null-space projection)
+
+Stacking the `M` observations of one feature:
+
+```
+r ≈ H_x δx + H_f δp_f + n,      n ~ N(0, σ² I),   r ∈ ℝ²ᴹ
+```
+
+`δp_f` is not in the state, and `p_f` was computed from the same clones,
+so it cannot be treated as known. Let `A` (2M × (2M − 3)) be an
+orthonormal basis of the left null space of `H_f` (`Aᵀ H_f = 0`,
+`Aᵀ A = I`; from a full QR decomposition of `H_f`). Then
+
+```
+r_o = Aᵀ r ≈ (Aᵀ H_x) δx + Aᵀ n,      Aᵀ n ~ N(0, σ² I)
+```
+
+depends only on the state. Geometrically: of the `2M` numbers, 3 are used
+up by the point's position; the other `2M − 3` say whether the clone
+poses are consistent with *some* single point.
+
+`σ` is the pixel noise divided by the focal length `f_x`. Lens distortion
+makes the true normalized noise slightly larger near the image edges; this
+is ignored.
+
+### Gate, update, and the window
+
+**Gate per feature.** `d² = r_oᵀ (H_o P H_oᵀ + σ² I)⁻¹ r_o` is χ² with
+`2M − 3` degrees of freedom for a good track and an honest filter.
+Features above the 0.99 quantile are rejected. The quantile for any DOF
+comes from the regularized incomplete gamma function (series below
+`x/2 < k/2 + 1`, continued fraction above), inverted by bisection.
+
+**Update.** All accepted features are stacked. If there are more rows than
+states, `H = Q₁ R₁` (thin QR) and the update uses `R₁` and `Q₁ᵀ r`
+instead: the same information in at most `dim(P)` rows, with the noise
+still `σ² I`. Then the usual gain, Joseph-form covariance, injection into
+the IMU state **and** every clone, and the reset Jacobian of §16 applied to
+each attitude block.
+
+**Window.** At most `N` clones. A feature is used when its track ends; when
+clone `N + 1` arrives, every feature seen in the oldest clone is used, and
+the oldest clone's rows and columns are deleted from `P`. Used features are
+forgotten, so no observation is used twice.
+
+### Standing still: the image-based zero-velocity update
+
+With no translation there is no parallax, every feature fails the 1° test,
+and the camera gives no updates at all: the IMU drifts freely. If the
+median image motion of the tracked features between consecutive frames
+stays below `zupt_max_disparity_px` for `zupt_min_frames` frames in a row,
+the vehicle is taken to be at rest and
+
+```
+z = 0 = v + n,    n ~ N(0, σ_v² I),    H = [0  I  0 …]
+```
+
+is applied. The decision uses only the images. One still frame is not
+enough: a vehicle moving slowly past distant walls produces single frames
+with very little image motion (measured on MH_01, see `experiments.md`).
+
+### What the camera can and cannot tell the filter
+
+Moving or rotating the whole world about the vertical changes no image,
+and gravity fixes only the vertical. So **absolute position (3) and heading
+(1) are unobservable**: their errors keep their initial size and grow with
+IMU drift. Tilt, velocity and the biases are observable (given enough
+motion). The filter's own covariance for these directions must therefore
+keep growing.
+
+A known weakness of this standard form: it linearizes each Jacobian at the
+latest estimate, and estimates of the same quantity at different times
+differ. That breaks the exact unobservability of heading in the linearized
+model, and the filter can gain small spurious heading information over
+long runs and become overconfident in heading. Fixes exist ("first-estimates
+Jacobians", observability-constrained MSCKF); they are not implemented here.

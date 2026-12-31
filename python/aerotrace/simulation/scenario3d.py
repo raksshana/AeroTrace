@@ -7,6 +7,8 @@ order**. Do not reorder; append new sources at the end.
     0: accelerometer noise       3: initial-estimate error        6: position-fix outliers
     1: gyroscope noise           4: accelerometer-bias random walk 7: stress perturbations
     2: position-fix noise        5: gyroscope-bias random walk       (``stress3d.py``)
+    8: landmark placement        9: pixel noise                   10: feature-track loss
+                                                                      (8-10: ``camera3d.py``)
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ from aerotrace.types3d import (
 )
 
 STREAM_ORDER_3D = ("accel", "gyro", "position_fix", "initial", "accel_bias_walk", "gyro_bias_walk",
-                   "outliers", "stress")
+                   "outliers", "stress", "landmarks", "pixel_noise", "track_loss")
 
 
 def make_rngs3d(seed: int) -> dict[str, np.random.Generator]:

@@ -326,3 +326,39 @@ class EskfHistory3D(NavHistory3D):
                 if arr.shape != (n,):
                     raise ValueError(f"{name} must have shape ({n},)")
                 _freeze(arr)
+
+
+@dataclass(frozen=True)
+class CameraFeatureStream:
+    """Tracked image features, one entry per camera frame (what a visual filter sees).
+
+    Features are given as undistorted normalized image coordinates
+    ``(x, y) = (X/Z, Y/Z)`` in the camera frame (pixels already mapped
+    through the lens model), with an id that persists while the same
+    point is tracked. No depths, no poses.
+
+    Attributes:
+        t_ns: (F,) frame times, integer ns (on the IMU grid).
+        ids: F arrays (n_k,) of int64 track ids.
+        xy: F arrays (n_k, 2) of normalized coordinates.
+    """
+
+    t_ns: IntArray
+    ids: tuple[IntArray, ...]
+    xy: tuple[FloatArray, ...]
+
+    def __post_init__(self) -> None:
+        _check_times(self.t_ns, "CameraFeatureStream")
+        if len(self.ids) != self.t_ns.size or len(self.xy) != self.t_ns.size:
+            raise ValueError("CameraFeatureStream: one ids/xy entry per frame required")
+        for i, (ids, xy) in enumerate(zip(self.ids, self.xy)):
+            if ids.ndim != 1 or ids.dtype != np.int64:
+                raise ValueError(f"frame {i}: ids must be a 1-D int64 array")
+            if np.unique(ids).size != ids.size:
+                raise ValueError(f"frame {i}: duplicate feature ids")
+            _check_rows(xy, ids.size, 2, f"frame {i} xy")
+            _freeze(ids, xy)
+        _freeze(self.t_ns)
+
+    def __len__(self) -> int:
+        return int(self.t_ns.size)

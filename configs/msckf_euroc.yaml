@@ -1,0 +1,37 @@
+# MSCKF on real EuRoC data: real IMU + real camera images, NO position fixes.
+#
+# Each run file supplies the sequence, the at-rest alignment and the IMU noise
+# model; its position-fix settings are not used. The reference trajectory is
+# used only for evaluation. Per seed, only the synthetic parts of the start
+# change: the heading-aid error and the initial position error.
+# Units: SI; angles in rad; pixels for image quantities.
+
+runs:
+  - euroc_mh01.yaml
+  - euroc_v101.yaml
+
+# IMU white-noise multiplier. x8 is what the position-fix NIS selected on
+# MH_01 (docs/experiments.md); kept, not re-tuned here.
+imu_noise_scale: 8.0
+
+# The camera cannot observe absolute position: the start defines the origin.
+# Heading comes from the run file's heading aid (2 deg std) and cannot be
+# corrected by the camera either.
+initial_position_std: 0.05   # m
+
+# Sliding-window lengths compared (camera poses kept; 20 Hz images).
+windows: [10, 20]
+
+msckf:
+  pixel_std: 0.7               # px; camera NIS per DOF ~1 on MH_01 (filter-side tuning)
+  min_observations: 3
+  gate_prob: 0.99
+  min_parallax_deg: 1.0
+  min_depth_m: 0.2
+  max_depth_m: 200.0
+  # Standing still: image motion below 0.3 px for 3 frames in a row. Chosen on
+  # MH_01 against the reference speed (no false triggers while moving there);
+  # V1_01 is a held-out check.
+  zupt_max_disparity_px: 0.3
+  zupt_min_frames: 3
+  zupt_velocity_std: 0.01      # m/s

@@ -5,11 +5,14 @@ simulated trajectory, simulated IMU readings, and synthetic GNSS-like
 Cartesian position fixes. Those sections are not evidence about real
 sensors, real GNSS, or real flight.
 
-The last three sections use real EuRoC recordings. **"Real IMU data: EuRoC
-MH_01_easy"** and **"Second real flight: EuRoC V1_01_easy"** use the real
-IMU; their position fixes are still synthetic (generated from the dataset's
-reference trajectory), and they are evaluated against that reference.
-**"Camera geometry check"** uses the real images and no filter.
+The sections after it use real EuRoC recordings, except **"MSCKF on
+simulated flights"**, which is synthetic again (a simulated camera).
+**"Real IMU data: EuRoC MH_01_easy"** and **"Second real flight: EuRoC
+V1_01_easy"** use the real IMU; their position fixes are still synthetic
+(generated from the dataset's reference trajectory), and they are evaluated
+against that reference. **"Camera geometry check"** uses the real images
+and no filter. **"MSCKF on real EuRoC data"** uses the real IMU and the
+real images, and no position fixes at all.
 
 ## Scenarios
 
@@ -1284,3 +1287,178 @@ to make this correction):
   error may be tracking (motion blur), although its stereo error is only
   slightly larger (0.107 vs 0.088 px).
 
+
+## MSCKF on simulated flights (IMU + camera, no position fixes)
+
+**Question.** Can tracked camera features replace position fixes? Does the
+filter stay honest when the only aiding is the camera?
+
+**Command:**
+
+```bash
+.venv/bin/python -m aerotrace.experiments.run_msckf_sim --config configs/msckf_sim.yaml --trials 50
+```
+
+**Setup** (math in `estimation_math.md` §20; camera model in
+`simulation/camera3d.py`).
+
+* **Flight and IMU:** `configs/sim3d_bias_outage.yaml` (120 s, 614 m flown,
+  constant accelerometer and gyro biases). **No position fixes at all**; the
+  file's fix and outage settings are unused.
+* **Start:** initial errors drawn and declared: 0.1 m, 0.1 m/s, 0.57° per
+  axis. Position and heading cannot be corrected by a camera, so these
+  initial errors stay.
+* **Camera:** forward-looking, EuRoC-like pinhole (752 × 480, f = 458 px, no
+  distortion), 20 Hz, 10 cm ahead of the IMU. 3000 landmarks uniform in a
+  200 × 140 × 40 m box, none within 5 m of the path; seen between 1 and
+  60 m. Pixel noise 1 px (white, per axis). Each track is lost with
+  probability 2 % per frame and re-detected under a new id. Data
+  association is perfect (no wrong matches): an idealization.
+* **Filter:** matched noise (1 px, the simulator's IMU noise), 10-pose
+  window (0.5 s), features used once seen in ≥ 3 poses, χ² gate at 0.99.
+
+### Results (measured, 50 seeds; median [5th, 95th percentile])
+
+| Metric | MSCKF (IMU + camera) | Ideal |
+|---|---|---|
+| Position RMSE | 0.75 [0.46, 1.08] m | |
+| Final position error | 0.53 [0.20, 1.21] m = **0.086 %** [0.032, 0.198] of distance | |
+| IMU-only strapdown final error | 6159 [5011, 7106] m | |
+| Tilt / heading RMSE | 0.13° / 0.49° | |
+| Mean NEES position / velocity / attitude | **2.94 / 2.84 / 2.71** | 3 each |
+| Mean NEES 9 navigation states / all 15 | **8.92 / 14.95** | 9 / 15 |
+| Camera NIS per DOF (pooled, all features) | **1.005** | 1 |
+| Features passing the gate | 99.0 % | 99 % (gate at 0.99) |
+| Features used / tracked per frame | 16 / 224 | |
+
+A 3° error in the camera mounting (one 40 s seed, exploratory run; the
+pitch case is a test):
+
+| Mounting error (3°) | Final error | Tilt RMSE | NEES (9) | Camera NIS per DOF |
+|---|---|---|---|---|
+| none | 1.11 m | 0.19° | 11 | 1.007 |
+| about the optical axis | 8.16 m | 1.08° | 2576 | 1.022 |
+| camera pitch | 7.12 m | 1.65° | 1694 | 1.030 |
+| camera pan | 3.37 m | 0.67° | 1586 | 1.018 |
+
+### Findings
+
+1. **The camera stops IMU drift.** Without any position fix, the error stays
+   below a metre over 614 m (0.09 % of distance), against 6 km for the IMU
+   alone. What remains is mostly the unobservable start: the initial
+   heading error rotates the whole path about the start point.
+2. **The filter is honest when its models are right.** NEES matches its
+   degrees of freedom for position, velocity, attitude and all 15 states,
+   the camera NIS per DOF is 1.005 over about 39 000 features per run, and
+   the gate rejects exactly the 1 % it should. The filter's own position
+   1σ tracks the actual error over the whole flight (figure).
+3. **The filter cannot detect a wrong camera calibration.** A 3° mounting
+   error makes the estimate wrong and 150–300× overconfident, while the
+   camera's NIS barely moves (1.02–1.03): the filter bends its attitude
+   estimate until the tracks look consistent again. Calibration has to be
+   checked separately, as the camera geometry check does.
+
+Figure: `results/msckf_sim/msckf_sim.png`.
+
+## MSCKF on real EuRoC data (real IMU + real camera, no position fixes)
+
+**Question.** Does the MSCKF work on the real recordings, with real
+tracking errors, real IMU noise and no position fixes at all?
+
+**Command** (needs the `vision` extra):
+
+```bash
+.venv/bin/python -m aerotrace.experiments.run_msckf_euroc --config configs/msckf_euroc.yaml --trials 10
+```
+
+**Setup.**
+
+* **Data:** real IMU and real cam0 images of MH_01_easy (154 s, 3078
+  frames, 73 m flown) and V1_01_easy (140 s, 2801 frames, 59 m). No position
+  fixes. Same start as the earlier EuRoC sections: at-rest alignment on the
+  IMU (tilt, gyro bias), heading aid = reference heading + 2° random error,
+  initial position = reference + 0.05 m random error (the start defines the
+  origin). Seeds change only those two draws.
+* **Tracking:** the KLT tracker of the camera geometry check (150 corners,
+  forward-backward check), run once per flight on the images only.
+* **Filter settings** and how they were chosen:
+  * IMU noise ×8: selected earlier by the position-fix NIS on MH_01; not re-tuned.
+  * Pixel noise 0.7 px: the camera NIS per DOF is 0.48 at 1 px and 1.7 at
+    0.5 px on MH_01 (10-pose window); 0.7 px gives 0.94. NIS uses no
+    reference.
+  * Rest detection: median image motion < 0.3 px for 3 frames in a row.
+    **Chosen on MH_01 using the reference speed**: a single frame below
+    0.5 px also fired on 25 frames while the drone moved at 0.3–0.4 m/s past
+    distant walls, and those false stops caused metres of error. With the
+    3-frame rule at 0.3 px it fired on 234 of the 308 frames where the
+    reference is at rest and on none while moving. V1_01 is the held-out
+    check: it fired 13 times, all in the last second after landing
+    (reference speed ≤ 0.6 cm/s).
+  * Window length: 10 and 20 poses (0.5 s and 1.0 s), both reported.
+* **Evaluation** against the dataset reference, with **no trajectory
+  alignment**: the errors include the start's position and heading error.
+
+### Results (measured, 10 seeds; median [5th, 95th percentile])
+
+| | MH_01, 10 poses | MH_01, 20 poses | V1_01, 10 poses | V1_01, 20 poses |
+|---|---|---|---|---|
+| Position RMSE | 0.55 [0.48, 0.70] m | **0.24** [0.18, 0.46] m | **0.21** [0.18, 0.26] m | 0.59 [0.45, 0.65] m |
+| Final error | 1.24 m (1.7 %) | 0.38 m (0.5 %) | 0.24 m (0.4 %) | 0.26 m (0.4 %) |
+| Maximum error | 1.31 m | 0.59 m | 0.42 m | 1.12 m |
+| Heading RMSE (final) | 5.1° (9.5°) | 2.7° (6.4°) | 4.1° (4.3°) | 9.5° (7.7°) |
+| Tilt RMSE | 0.54° | 0.50° | 2.50° | 2.67° |
+| Mean NEES pos / vel / att (ideal 3) | 13.5 / 10.7 / 37.5 | 6.3 / 9.9 / 35.9 | 7.6 / 7.5 / 664 | 80 / 127 / 1081 |
+| Camera NIS per DOF (ideal 1) | 0.94 | 1.45 | 1.05 | 1.89 |
+| Features passing the gate | 93 % | 88 % | 94 % | 87 % |
+| IMU-only strapdown final error | 4920 m | 4920 m | 2300 m | 2300 m |
+
+Without rest detection (exploratory run, MH_01, IMU ×1, 1 px), the filter
+diverged: the drone sits still for the first 15 s of the run, nothing can be
+triangulated, the IMU drifts 4 m and 0.6 m/s unchecked, and the camera
+updates after take-off never recover (final error 6.3 km).
+
+### Findings
+
+1. **The camera replaces the position fixes on real data.** With no
+   position fixes, position RMSE is 0.2–0.6 m on both flights, against
+   2–5 km for the IMU alone. The best results (0.21–0.24 m RMSE) are
+   comparable in size to published filter-based results on these
+   sequences, which are usually reported after trajectory alignment (not
+   applied here).
+2. **Standing still has to be handled.** At rest there is no parallax and
+   the camera gives no updates. Detecting rest from the images and applying
+   a zero-velocity update fixed the divergence. One-frame detection was not
+   safe: slow flight past distant walls looks still for single frames.
+3. **Heading drift is the largest error left, and the filter is
+   overconfident about it.** The camera cannot observe heading; it drifts
+   by 4–10° over a flight. Part of it is the gyro z-bias, which the camera
+   only sees weakly (on MH_01 the filter ends at 0.0775 rad/s against the
+   reference 0.0783; a 0.001 rad/s error is 9° over 150 s). Attitude NEES on
+   MH_01 is 36–38 (ideal 3): the filter believes its heading more than it
+   should, consistent with the known linearization weakness of the standard
+   MSCKF (`estimation_math.md` §20). Position and velocity NEES are 2–4×
+   too large on MH_01.
+4. **No window length wins on both flights.** 20 poses are better on MH_01
+   (0.24 vs 0.55 m RMSE) and worse on V1_01 (0.59 vs 0.21 m), where the
+   heading error jumps to about 12° in the first seconds, while V1_01 is
+   already moving (cause not established). With two flights, no general
+   choice can be made.
+5. **V1_01's attitude NEES (660–1080) is dominated by its reference.** Its
+   tilt "error" of 2.5° is the size of the reference-attitude problem found
+   in the previous sections; position on V1_01 is as good as on MH_01.
+
+**Limits.**
+
+* Two flights, both "easy", both indoors. Settings (pixel noise, rest
+  detection) were chosen on MH_01; only the rest detection had a clean
+  held-out check, and V1_01 had little rest to detect.
+* Seeds vary only the synthetic start; the real IMU and images are one
+  recording each, so the 5–95 % bands understate the run-to-run spread a
+  new flight would show.
+* The camera extrinsics and intrinsics come from the dataset calibration
+  and are not estimated online; as the simulation shows, an error in them
+  would not be detected by the filter.
+* Only cam0 is used (no stereo), and no loop closure: the error of any
+  odometry grows without bound over longer flights.
+
+Figure: `results/msckf_euroc/msckf_euroc.png`.

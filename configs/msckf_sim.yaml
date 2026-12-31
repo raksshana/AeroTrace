@@ -1,0 +1,44 @@
+# MSCKF on simulated data: IMU + a camera tracking fixed landmarks, no position fixes.
+#
+# Flight, IMU noise, IMU biases and the filter's IMU noise model come from the
+# scenario file below. Its position-fix and outage settings are NOT used: this
+# filter receives no position fixes at all.
+# Units: SI; angles in rad; pixels for image quantities.
+
+scenario: sim3d_bias_outage.yaml     # relative to this file
+
+# The camera cannot observe absolute position or heading, so their initial
+# errors never shrink. They are kept small here so that the drift the filter
+# adds is visible (drawn and declared, as in the other experiments).
+initial:
+  position_std: 0.1      # m per axis
+  velocity_std: 0.1      # m/s per axis
+  attitude_std: 0.01     # rad per axis (0.57 deg)
+
+camera:                  # see simulation/camera3d.py for the model
+  rate_hz: 20.0          # EuRoC camera rate
+  pixel_std: 1.0         # px, white per axis (assumption)
+  fx: 458.0              # EuRoC-like pinhole intrinsics, no distortion
+  fy: 457.0
+  cx: 367.0
+  cy: 248.0
+  width: 752
+  height: 480
+  p_BC: [0.1, 0.0, 0.0]  # camera 10 cm ahead of the IMU, looking forward
+  n_landmarks: 3000
+  box_min: [-100.0, -70.0, -5.0]
+  box_max: [100.0, 70.0, 35.0]
+  clearance_m: 5.0
+  min_range_m: 1.0
+  max_range_m: 60.0
+  border_px: 8.0
+  track_loss_prob: 0.02  # per frame
+
+msckf:
+  pixel_std: 1.0         # assumed = simulated (matched filter)
+  max_clones: 10         # 0.5 s window at 20 Hz
+  min_observations: 3
+  gate_prob: 0.99
+  min_parallax_deg: 1.0
+  min_depth_m: 0.2
+  max_depth_m: 200.0
