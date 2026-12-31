@@ -73,8 +73,8 @@ copes *and stays honest*:
 | 3D robustness | outliers and lockout in 3D | χ² gate + "suspend the gate" lockout recovery; Huber down-weighting | lockout on burst stress tests: up to 43 % → 0 % (both); the 2D-style reset made it worse (59 %); with frequent outliers suspend is more accurate, Huber has smaller worst cases; neither fully restores honesty |
 | Real IMU data | real sensors are noisier than their datasheet and biased | EuRoC loader, start-up alignment, noise tuning by NIS | real drone IMU + 1 m synthetic fixes: 1.35 m position error (fixes alone: 2.1 m); NIS-tuned filter honest against the reference (NEES 8.3 vs 9); learns the real gyro and accel biases; IMU alone drifts 21 m in 30 s. Second flight with the same settings: 1.31 m, position honest; its reference attitude appears offset by about 2.5° |
 | Camera check | cameras need exact calibration and timing before a filter can use them | camera model with lens distortion (NumPy), EuRoC camera loader, corner tracking (OpenCV), epipolar geometry check | stereo matches fit the calibration to 0.09 px; tracks over 0.25 s fit the reference motion to 0.19 px; clocks agree to 0.2 ms; independently confirms the second flight's reference attitude is off |
-| Camera aiding (simulated) | no GPS at all; only an IMU and a camera | MSCKF: a sliding window of past poses, corrected by how tracked image points move; simulated camera and landmarks | no position fixes: 0.75 m position error over 614 m (IMU alone: 6 km), and honest (NEES 2.9 / 2.8 / 2.7 vs 3 for position / velocity / attitude; camera NIS 1.005 vs 1); a 3° camera-mounting error goes undetected by the filter |
-| Camera aiding (real) | the same on real recordings | MSCKF on the real IMU and images, detection of standing still from the images | no position fixes: 0.2–0.6 m position error on both flights (IMU alone: 2–5 km); heading still drifts 4–10° and the filter is overconfident about it |
+| Camera aiding (simulated) | no GPS at all; only an IMU and a camera | MSCKF: a sliding window of past poses, corrected by how tracked image points move; simulated camera and landmarks | no position fixes: 0.75 m position error over 614 m (IMU alone: 6 km), and honest (NEES 3.0 / 2.8 / 2.8 vs 3 for position / velocity / attitude; camera NIS 1.005 vs 1); a 3° camera-mounting error goes undetected by the filter |
+| Camera aiding (real) | the same on real recordings | MSCKF on the real IMU and images, detection of standing still from the images, a constraint that keeps heading unobservable | no position fixes: 0.3–0.5 m position error on both flights (IMU alone: 2–5 km); heading drifts 3–6°; the constraint brought heading NEES from 23–311 down to 1.2–7.7 (ideal 1): far more honest, not fully |
 | C++ port | flight software is C++ | 2D filters in C++17 / Eigen | matches Python to ~1e-13 m |
 
 ## Quick start
@@ -233,6 +233,7 @@ samples, GPS fixes, initial estimate).
 | **Tilt / heading** | Roll and pitch error / yaw (compass direction) error |
 | **Epipolar constraint** | A point seen from two camera positions must appear on a specific line in the second image; how far it misses (in pixels) tests calibration, timing and poses |
 | **MSCKF** | Multi-State Constraint Kalman Filter: keeps recent camera poses in the state; each tracked point must be explainable by one fixed 3D position, which corrects those poses |
+| **Observability constraint** | A camera cannot tell which way is north or where the start was; the standard MSCKF slowly "learns" heading anyway and becomes overconfident. The constraint adjusts its math so those two things stay unknown, as they truly are |
 | **Zero-velocity update** | When the vehicle is detected to be standing still, the filter is told "velocity = 0" |
 | **Static alignment** | At start-up, while still: gravity gives tilt, and the average gyro reading gives its bias |
 
@@ -256,13 +257,15 @@ samples, GPS fixes, initial estimate).
   observe heading either: with camera aiding alone it drifts.
 * Camera aiding uses the dataset's camera calibration as given; the filter
   cannot detect an error in it (measured in simulation).
+* The observability constraint needs a reasonable start: with a 3° start
+  attitude error it corrects tilt more slowly (measured in simulation).
 * The C++ port covers the 2D filters only.
 
 ## Next steps
 
 * Try the harder EuRoC flights (medium, difficult) with the same settings.
-* Make the MSCKF honest about heading ("first-estimates Jacobians"), and
-  use both cameras (stereo).
+* Use both cameras (stereo) in the MSCKF, and find out why it is still
+  overconfident in position on real data.
 * Port the 3D filter to **C++**.
 * Compare a **learned sensor-reliability model** against the classical
   gating and recovery baseline built here.

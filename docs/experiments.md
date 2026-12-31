@@ -1315,18 +1315,20 @@ filter stay honest when the only aiding is the camera?
   probability 2 % per frame and re-detected under a new id. Data
   association is perfect (no wrong matches): an idealization.
 * **Filter:** matched noise (1 px, the simulator's IMU noise), 10-pose
-  window (0.5 s), features used once seen in ≥ 3 poses, χ² gate at 0.99.
+  window (0.5 s), features used once seen in ≥ 3 poses, χ² gate at 0.99,
+  observability constraint on (`estimation_math.md` §20).
 
 ### Results (measured, 50 seeds; median [5th, 95th percentile])
 
 | Metric | MSCKF (IMU + camera) | Ideal |
 |---|---|---|
-| Position RMSE | 0.75 [0.46, 1.08] m | |
-| Final position error | 0.53 [0.20, 1.21] m = **0.086 %** [0.032, 0.198] of distance | |
+| Position RMSE | 0.75 [0.44, 1.07] m | |
+| Final position error | 0.52 [0.20, 1.18] m = **0.085 %** [0.032, 0.192] of distance | |
 | IMU-only strapdown final error | 6159 [5011, 7106] m | |
 | Tilt / heading RMSE | 0.13° / 0.49° | |
-| Mean NEES position / velocity / attitude | **2.94 / 2.84 / 2.71** | 3 each |
-| Mean NEES 9 navigation states / all 15 | **8.92 / 14.95** | 9 / 15 |
+| Mean NEES position / velocity / attitude | **2.98 / 2.80 / 2.77** | 3 each |
+| Mean NEES 9 navigation states / all 15 | **8.93 / 14.99** | 9 / 15 |
+| Mean heading NEES (mean over seeds; median 0.61) | **0.99** | 1 |
 | Camera NIS per DOF (pooled, all features) | **1.005** | 1 |
 | Features passing the gate | 99.0 % | 99 % (gate at 0.99) |
 | Features used / tracked per frame | 16 / 224 | |
@@ -1357,6 +1359,19 @@ pitch case is a test):
    camera's NIS barely moves (1.02–1.03): the filter bends its attitude
    estimate until the tracks look consistent again. Calibration has to be
    checked separately, as the camera geometry check does.
+4. **The observability constraint changes nothing here, and needs a good
+   start.** On this flight the standard MSCKF is already honest about
+   heading (heading NEES 1.03 vs 0.99 constrained; the other numbers nearly
+   unchanged): errors stay small, so the linearization points barely move. The
+   benefit shows on real data (next section). Exploratory runs (16–20
+   seeds) with a 3° initial attitude error instead of 0.57° found the
+   constraint's weakness: the blind directions are computed from the
+   estimates, so with a bad start the constrained filter corrects tilt more
+   slowly (tilt RMS 2.1° vs 1.3° in the first 2 s) and is overconfident in
+   tilt for about 20 s (squared tilt error over its own variance 37–49,
+   ideal about 1), recovering by 40 s; position RMSE 1.03 vs 0.72 m.
+   Applying only one half of the constraint (prediction or camera rows) is
+   worse than either the full constraint or none (heading NEES 29–40).
 
 Figure: `results/msckf_sim/msckf_sim.png`.
 
@@ -1395,6 +1410,9 @@ tracking errors, real IMU noise and no position fixes at all?
     check: it fired 13 times, all in the last second after landing
     (reference speed ≤ 0.6 cm/s).
   * Window length: 10 and 20 poses (0.5 s and 1.0 s), both reported.
+  * Observability constraint on (heading and absolute position kept
+    unobservable, `estimation_math.md` §20). The standard filter without it
+    is compared below.
 * **Evaluation** against the dataset reference, with **no trajectory
   alignment**: the errors include the start's position and heading error.
 
@@ -1402,15 +1420,28 @@ tracking errors, real IMU noise and no position fixes at all?
 
 | | MH_01, 10 poses | MH_01, 20 poses | V1_01, 10 poses | V1_01, 20 poses |
 |---|---|---|---|---|
-| Position RMSE | 0.55 [0.48, 0.70] m | **0.24** [0.18, 0.46] m | **0.21** [0.18, 0.26] m | 0.59 [0.45, 0.65] m |
-| Final error | 1.24 m (1.7 %) | 0.38 m (0.5 %) | 0.24 m (0.4 %) | 0.26 m (0.4 %) |
-| Maximum error | 1.31 m | 0.59 m | 0.42 m | 1.12 m |
-| Heading RMSE (final) | 5.1° (9.5°) | 2.7° (6.4°) | 4.1° (4.3°) | 9.5° (7.7°) |
-| Tilt RMSE | 0.54° | 0.50° | 2.50° | 2.67° |
-| Mean NEES pos / vel / att (ideal 3) | 13.5 / 10.7 / 37.5 | 6.3 / 9.9 / 35.9 | 7.6 / 7.5 / 664 | 80 / 127 / 1081 |
-| Camera NIS per DOF (ideal 1) | 0.94 | 1.45 | 1.05 | 1.89 |
+| Position RMSE | 0.52 [0.48, 0.63] m | **0.30** [0.21, 0.56] m | 0.36 [0.23, 0.42] m | **0.27** [0.21, 0.35] m |
+| Final error | 1.15 m (1.6 %) | 0.36 m (0.5 %) | 0.26 m (0.4 %) | 0.26 m (0.4 %) |
+| Maximum error | 1.19 m | 0.61 m | 0.70 m | 0.54 m |
+| Heading RMSE (final) | 3.2° (6.0°) | 2.9° (6.3°) | 1.9° (3.4°) | 3.5° (3.2°) |
+| Filter's own final heading 1σ | 1.7° | 1.2° | 1.5° | 1.1° |
+| Mean heading NEES (ideal 1) | **3.5** | 5.6 | **1.2** | 7.7 |
+| Tilt RMSE | 0.68° | 0.48° | 2.51° | 2.43° |
+| Mean NEES pos / vel / att (ideal 3) | 12.5 / 7.1 / 14.3 | 5.4 / 9.4 / 15.8 | 11.7 / 14.0 / 632 | 19.5 / 10.8 / 835 |
+| Camera NIS per DOF (ideal 1) | 0.94 | 1.46 | 1.05 | 1.90 |
 | Features passing the gate | 93 % | 88 % | 94 % | 87 % |
 | IMU-only strapdown final error | 4920 m | 4920 m | 2300 m | 2300 m |
+
+**Standard MSCKF vs observability-constrained** (same data, seeds and
+settings; standard = `observability_constrained: false`):
+
+| | MH_01, 10 | MH_01, 20 | V1_01, 10 | V1_01, 20 |
+|---|---|---|---|---|
+| Heading NEES, standard → constrained (ideal 1) | 31.6 → **3.5** | 25.8 → **5.6** | 22.6 → **1.2** | 311 → **7.7** |
+| Own final heading 1σ, standard → constrained | 0.88° → 1.69° | 0.45° → 1.15° | 0.73° → 1.53° | 0.46° → 1.09° |
+| Heading RMSE, standard → constrained | 5.1° → 3.2° | 2.7° → 2.9° | 4.1° → 1.9° | 9.5° → 3.5° |
+| Attitude NEES, standard → constrained (ideal 3) | 37.5 → 14.3 | 35.9 → 15.8 | 664 → 632 | 1081 → 835 |
+| Position RMSE, standard → constrained | 0.55 → 0.52 m | 0.24 → 0.30 m | 0.21 → 0.36 m | 0.59 → 0.27 m |
 
 Without rest detection (exploratory run, MH_01, IMU ×1, 1 px), the filter
 diverged: the drone sits still for the first 15 s of the run, nothing can be
@@ -1420,8 +1451,8 @@ updates after take-off never recover (final error 6.3 km).
 ### Findings
 
 1. **The camera replaces the position fixes on real data.** With no
-   position fixes, position RMSE is 0.2–0.6 m on both flights, against
-   2–5 km for the IMU alone. The best results (0.21–0.24 m RMSE) are
+   position fixes, position RMSE is 0.3–0.5 m on both flights, against
+   2–5 km for the IMU alone. The best results (0.27–0.30 m RMSE) are
    comparable in size to published filter-based results on these
    sequences, which are usually reported after trajectory alignment (not
    applied here).
@@ -1429,21 +1460,26 @@ updates after take-off never recover (final error 6.3 km).
    the camera gives no updates. Detecting rest from the images and applying
    a zero-velocity update fixed the divergence. One-frame detection was not
    safe: slow flight past distant walls looks still for single frames.
-3. **Heading drift is the largest error left, and the filter is
-   overconfident about it.** The camera cannot observe heading; it drifts
-   by 4–10° over a flight. Part of it is the gyro z-bias, which the camera
-   only sees weakly (on MH_01 the filter ends at 0.0775 rad/s against the
-   reference 0.0783; a 0.001 rad/s error is 9° over 150 s). Attitude NEES on
-   MH_01 is 36–38 (ideal 3): the filter believes its heading more than it
-   should, consistent with the known linearization weakness of the standard
-   MSCKF (`estimation_math.md` §20). Position and velocity NEES are 2–4×
-   too large on MH_01.
-4. **No window length wins on both flights.** 20 poses are better on MH_01
-   (0.24 vs 0.55 m RMSE) and worse on V1_01 (0.59 vs 0.21 m), where the
-   heading error jumps to about 12° in the first seconds, while V1_01 is
-   already moving (cause not established). With two flights, no general
-   choice can be made.
-5. **V1_01's attitude NEES (660–1080) is dominated by its reference.** Its
+3. **Heading drift is the largest error left.** The camera cannot observe
+   heading; it drifts by 3–6° over a flight. Part of it is the gyro z-bias,
+   which the camera only sees weakly (on MH_01 the standard filter ends at
+   0.0775 rad/s against the reference 0.0783; a 0.001 rad/s error is 9° over
+   150 s).
+4. **The observability constraint makes the heading confidence far more
+   honest.** The standard MSCKF claimed heading 4–10× more precisely than it
+   was (heading NEES 23–311, ideal 1). With the constraint the filter's
+   heading 1σ roughly doubles and heading NEES drops to 1.2–7.7; the
+   heading error itself also falls on three of the four runs. It is still
+   overconfident with 20 poses (NEES 5.6 and 7.7). Position changes in both
+   directions (0.21 → 0.36 m and 0.59 → 0.27 m on V1_01): no accuracy claim
+   is made from four runs. Position NEES (5–20) remains too high: the filter
+   is still overconfident in position, for reasons not established here.
+5. **The window length question is open.** With the constraint, 20 poses
+   gave the lower position error on both flights (0.30 vs 0.52 m and 0.27
+   vs 0.36 m) but the less honest heading. Without it, 20 poses was better
+   on MH_01 and worse on V1_01. With two flights, no general choice can be
+   made.
+6. **V1_01's attitude NEES (630–840) is dominated by its reference.** Its
    tilt "error" of 2.5° is the size of the reference-attitude problem found
    in the previous sections; position on V1_01 is as good as on MH_01.
 

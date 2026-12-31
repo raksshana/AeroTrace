@@ -35,3 +35,6 @@ msckf:
   zupt_max_disparity_px: 0.3
   zupt_min_frames: 3
   zupt_velocity_std: 0.01      # m/s
+  # Keep heading and absolute position unobservable, as they truly are
+  # (false = standard MSCKF, which becomes overconfident in heading).
+  observability_constrained: true

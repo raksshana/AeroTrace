@@ -37,6 +37,10 @@ def _section(cls: type, d: Any, name: str) -> Any:
                 raise ConfigError(f"'{name}.{key}' must be a list of numbers") from exc
             if len(kw[key]) != 3:
                 raise ConfigError(f"'{name}.{key}' must have three entries")
+        elif names[key].type == "bool":
+            if not isinstance(value, bool):
+                raise ConfigError(f"'{name}.{key}' must be true or false")
+            kw[key] = value
         elif names[key].type in ("int",):
             if not isinstance(value, int) or isinstance(value, bool):
                 raise ConfigError(f"'{name}.{key}' must be an integer")

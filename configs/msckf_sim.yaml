@@ -42,3 +42,4 @@ msckf:
   min_parallax_deg: 1.0
   min_depth_m: 0.2
   max_depth_m: 200.0
+  observability_constrained: true   # heading and absolute position kept unobservable

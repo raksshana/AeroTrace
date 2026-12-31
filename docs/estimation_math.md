@@ -1230,9 +1230,63 @@ IMU drift. Tilt, velocity and the biases are observable (given enough
 motion). The filter's own covariance for these directions must therefore
 keep growing.
 
-A known weakness of this standard form: it linearizes each Jacobian at the
+A known weakness of the standard form: it linearizes each Jacobian at the
 latest estimate, and estimates of the same quantity at different times
 differ. That breaks the exact unobservability of heading in the linearized
-model, and the filter can gain small spurious heading information over
-long runs and become overconfident in heading. Fixes exist ("first-estimates
-Jacobians", observability-constrained MSCKF); they are not implemented here.
+model, and the filter gains spurious heading information and becomes
+overconfident in heading (measured on EuRoC: heading NEES 23 to 311, ideal 1).
+
+### Keeping heading unobservable (observability constraint)
+
+Write the two blind directions as error-state vectors. Rotating the whole
+world by a small angle `a` about gravity `g` changes every estimate, and
+the error state changes by `a N`, with (body-frame `δθ`, so the attitude
+part is gravity seen from the body):
+
+```
+IMU:      N_I = [ -[p]x g ;  -[v]x g ;  Rᵀ g ;  0 ;  0 ]      (dp, dv, dθ, b_a, b_g)
+clone i:  N_i = [ -[p_i]x g ;  R_iᵀ g ]                      (dp_i, dθ_i)
+feature:  N_f = -[p_f]x g
+```
+
+Shifting the world by `t` changes every position by `t` and nothing else.
+For the true system no measurement sees these changes, and propagation
+turns `N` at one time into `N` at the next. The fix (Hesch et al., 2014;
+the form used by the open MSCKF-VIO) enforces both properties exactly in
+the linearized filter, at fixed linearization points:
+
+* **Linearization points.** The IMU part uses the *propagated* estimate of
+  each step (before any update). Each clone keeps the pose it had when it
+  was taken, even after later updates move it.
+* **Prediction.** `F` must satisfy `F N_I(old) = N_I(new)`. The position and
+  velocity blocks already do (`F_pp = F_vv = I`, `F_pv = dt I`), so set
+  `F_θθ = R_newᵀ R_old` and change `F_vθ`, `F_pθ` by the smallest amount
+  (Frobenius norm) that makes, with `u = R_oldᵀ g`,
+
+  ```
+  F_vθ u = [v_old - v_new]x g,        F_pθ u = [p_old + v_old dt - p_new]x g
+  ```
+
+  The smallest change to a matrix `A` that gives `A u = w` is
+  `A - (A u - w) uᵀ / (uᵀ u)`.
+* **Camera rows.** A world shift must be invisible, so `H_f = -H_p` (this
+  already holds for the true Jacobians). A world rotation must be invisible:
+  using `H_f = -H_p`, `H_p (-[p_i]x g) + H_θ R_iᵀ g + H_f (-[p_f]x g) = 0`
+  becomes `[H_p  H_θ] u_i = 0` with `u_i = ([p_f - p_i]x g ; R_iᵀ g)`. Each
+  observation's 2x6 block is changed minimally to satisfy it, and `H_f`
+  follows. At the linearization point the true Jacobians already satisfy
+  it (a test checks the adjustment is then a no-op); it only matters after
+  a clone has been corrected.
+
+Then every camera row obeys `H N = 0`, so updates add no information along
+`N`, and `F` carries `N` forward. Tests check both identities to round-off
+and that the unconstrained filter violates them.
+
+**Limitation (measured).** The blind directions are computed from the
+filter's own estimates. If those start far off, the directions are wrong
+too and some real tilt information is thrown away: in simulation, with a 3°
+initial attitude error the constrained filter corrects tilt more slowly and
+is overconfident in tilt for about 20 s (squared tilt error over its own
+variance up to 49, ideal about 1) before
+recovering. With 0.6° it behaves like the standard filter. On EuRoC the
+start is an at-rest alignment (tilt known to about 0.1°), where it helps.

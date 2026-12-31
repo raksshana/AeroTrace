@@ -12,7 +12,7 @@ error); the IMU and images are the same real recording every time.
 Metrics against the dataset reference (evaluation only): position RMSE,
 final and maximum error, final error as a percentage of the distance
 flown, tilt and heading RMSE, mean NEES of position, velocity and attitude
-(3 DOF each), the camera's pooled NIS per DOF, gate acceptance, frames
+(3 DOF each) and of heading alone (1 DOF), the camera's pooled NIS per DOF, gate acceptance, frames
 judged at rest, and the IMU-only strapdown error. No trajectory alignment
 is applied: errors include the unobservable start (initial position and
 heading error), as the filter would experience them.
@@ -41,6 +41,7 @@ from aerotrace.estimation.msckf import run_msckf
 from aerotrace.estimation.strapdown import run_strapdown
 from aerotrace.evaluation.metrics3d import nees3, position_errors3, tilt_errors, vertical_heading_errors
 from aerotrace.experiments.run_2d import REPO_ROOT, _git_revision, _summary
+from aerotrace.experiments.run_eskf3d import attitude_sigmas
 from aerotrace.experiments.run_euroc import scaled
 from aerotrace.experiments.run_msckf_sim import no_fixes
 from aerotrace.types3d import CameraFeatureStream
@@ -58,12 +59,15 @@ def _job(args: tuple) -> dict:
     e = position_errors3(ref, h)
     dist = float(np.sum(np.linalg.norm(np.diff(ref.position, axis=0), axis=1)))
     head = vertical_heading_errors(ref, h)
+    _, head_sd = attitude_sigmas(h)
     row = {
         "pos_rmse_m": float(np.sqrt(np.mean(e**2))), "final_err_m": float(e[-1]), "max_err_m": float(e.max()),
         "final_err_pct_distance": float(100.0 * e[-1] / dist), "distance_m": dist,
         "tilt_rmse_deg": float(np.degrees(np.sqrt(np.mean(tilt_errors(ref, h) ** 2)))),
         "heading_rmse_deg": float(np.degrees(np.sqrt(np.mean(head**2)))),
         "final_heading_err_deg": float(np.degrees(abs(head[-1]))),
+        "final_heading_sd_deg": float(np.degrees(head_sd[-1])),
+        "mean_nees_heading": float(np.mean(head**2 / head_sd**2)),
         "mean_nees_pos": float(nees3(ref, h, slice(0, 3)).mean()),
         "mean_nees_vel": float(nees3(ref, h, slice(3, 6)).mean()),
         "mean_nees_att": float(nees3(ref, h, slice(6, 9)).mean()),
@@ -114,7 +118,8 @@ def format_result(res: dict, trials: int) -> str:
             lines += [
                 f"  window {w}: RMSE {f('pos_rmse_m')} m; final {f('final_err_m')} m "
                 f"({f('final_err_pct_distance')} % of {m['distance_m']['median']:.0f} m); max {f('max_err_m')} m",
-                f"    tilt {f('tilt_rmse_deg')} deg, heading {f('heading_rmse_deg')} deg (final {f('final_heading_err_deg')})",
+                f"    tilt {f('tilt_rmse_deg')} deg, heading {f('heading_rmse_deg')} deg (final {f('final_heading_err_deg')}, "
+                f"own 1-sigma {f('final_heading_sd_deg')}); heading NEES (1) {f('mean_nees_heading', 1)}",
                 f"    NEES pos/vel/att (3) {f('mean_nees_pos', 1)} / {f('mean_nees_vel', 1)} / {f('mean_nees_att', 1)}",
                 f"    camera NIS/DOF {f('nis_per_dof')}, gate accepts {f('gate_accept_rate')}, "
                 f"features used/frame {m['features_per_frame']['median']:.0f}, rest frames {m['rest_frames']['median']:.0f}",

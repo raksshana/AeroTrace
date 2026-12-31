@@ -47,11 +47,16 @@ error-state filter of ``eskf3d.py``. Full derivation in
   frames with very little image motion.
 
 What the camera cannot tell the filter: absolute position and heading
-(rotating or shifting the whole world changes no image). Those errors stay
-at their initial size plus IMU drift; tilt, velocity and the biases are
-observable. This standard MSCKF linearizes at the latest estimate, which
-is known to let it gain small spurious heading information over long runs
-(the "first-estimates" problem); it is not corrected here.
+(rotating the whole world about gravity, or shifting it, changes no
+image). Those errors stay at their initial size plus IMU drift; tilt,
+velocity and the biases are observable. Linearizing every Jacobian at the
+latest estimate (the standard MSCKF) breaks this in the linearized filter
+and makes it overconfident in heading. With ``observability_constrained``
+(default) the prediction and the camera rows are minimally adjusted so
+both directions stay exactly unobservable (``constrain_transition``,
+``constrain_feature_jacobians``; Hesch et al. 2014). It needs a reasonable
+start: the directions come from the estimates, so a start attitude off by
+degrees makes tilt converge more slowly (``docs/estimation_math.md`` §20).
 
 The filter sees only :class:`EstimatorInputs3D` (IMU and initial estimate),
 a :class:`CameraFeatureStream` and the camera calibration. No truth.
@@ -66,11 +71,12 @@ from functools import lru_cache
 import numpy as np
 
 from aerotrace.config3d import FilterConfig3D
-from aerotrace.estimation.eskf3d import N_ERR, TH, NominalState, error_transition, initial_covariance, inject, process_noise
+from aerotrace.estimation.eskf3d import (N_ERR, P_, TH, V_, NominalState, error_transition, initial_covariance, inject,
+                                         process_noise)
 from aerotrace.estimation.strapdown import strapdown_step
 from aerotrace.geometry.fast import qexp, qmul, qnormalize, rotmat, skew3
 from aerotrace.types import FloatArray, IntArray
-from aerotrace.types3d import CameraFeatureStream, EskfHistory3D, EstimatorInputs3D
+from aerotrace.types3d import GRAVITY_W, CameraFeatureStream, EskfHistory3D, EstimatorInputs3D
 from aerotrace.vision.camera import CameraCalibration
 
 CLONE_DIM = 6  # (dp, dtheta) per clone
@@ -101,6 +107,11 @@ class MsckfConfig:
         zupt_min_frames: consecutive frames below the threshold before a
             zero-velocity update is applied (from that frame on).
         zupt_velocity_std: assumed velocity noise while at rest (m/s).
+        observability_constrained: keep the camera from "seeing" heading and
+            absolute position (which it cannot): every prediction step and
+            every feature Jacobian is minimally adjusted so that these two
+            directions stay unobservable (see the module notes). False gives
+            the standard MSCKF, which slowly becomes overconfident in heading.
     """
 
     pixel_std: float = 1.0
@@ -113,6 +124,7 @@ class MsckfConfig:
     zupt_max_disparity_px: float = 0.0
     zupt_velocity_std: float = 0.01
     zupt_min_frames: int = 3
+    observability_constrained: bool = True
 
     def __post_init__(self) -> None:
         if not self.pixel_std > 0.0:
@@ -294,6 +306,59 @@ class _Clone:
     cid: int
     p: FloatArray
     q: FloatArray
+    p_lin: FloatArray  # pose estimate when the clone was taken (its null-space linearization point)
+    R_lin: FloatArray
+
+
+def _project_out(A: FloatArray, u: FloatArray, w: FloatArray) -> FloatArray:
+    """Smallest change to ``A`` (Frobenius norm) that makes ``A u = w``."""
+    return A - np.outer(A @ u - w, u / (u @ u))
+
+
+def constrain_transition(F: FloatArray, lin_old: tuple[FloatArray, FloatArray, FloatArray],
+                         lin_new: tuple[FloatArray, FloatArray, FloatArray], dt: float) -> FloatArray:
+    """Adjust the IMU transition so it carries the heading direction from one step to the next.
+
+    Rotating the whole world by a small angle ``a`` about gravity changes the
+    error state by ``a * N(x)`` with
+    ``N = [-[p]x g, -[v]x g, R^T g, 0, 0]`` (dp, dv, dtheta, biases). The
+    true system maps ``N(x_k)`` to ``N(x_k+1)``; ``F`` evaluated at updated
+    estimates does not quite, which lets updates leak heading information.
+    With ``lin = (p, v, R)`` the propagated estimates at both ends, set
+    ``F_thth = R_new^T R_old`` and change ``F_vth``, ``F_pth`` minimally so
+    that ``F N(lin_old) = N(lin_new)`` holds exactly (the other blocks
+    already satisfy it: ``F_pp = F_vv = I``, ``F_pv = dt I``).
+    Shifting the world (translation) is preserved by ``F`` already.
+    """
+    p0, v0, R0 = lin_old
+    p1, v1, R1 = lin_new
+    g = GRAVITY_W
+    u = R0.T @ g
+    F = F.copy()
+    F[TH, TH] = R1.T @ R0
+    F[V_, TH] = _project_out(F[V_, TH], u, skew3(v0 - v1) @ g)
+    F[P_, TH] = _project_out(F[P_, TH], u, skew3(p0 + dt * v0 - p1) @ g)
+    return F
+
+
+def constrain_feature_jacobians(Hc: FloatArray, p_lin: FloatArray, R_lin: FloatArray, p_f: FloatArray
+                                ) -> tuple[FloatArray, FloatArray]:
+    """Make each observation blind to a world rotation about gravity and a world shift.
+
+    For clone ``(dp, dtheta)`` and feature ``dp_f``, a world shift is
+    ``(I, 0; I)`` and a small rotation about gravity is
+    ``(-[p_c]x g, R_c^T g; -[p_f]x g)``. The image cannot change under
+    either, so ``H_f = -H_p`` (shift) and ``H_c u = 0`` with
+    ``u = ([p_f - p_c]x g, R_c^T g)`` (rotation, after using ``H_f = -H_p``).
+    ``Hc`` (M, 2, 6) is changed minimally to satisfy this at the clones'
+    linearization points; ``H_f`` follows. Returns ``(Hc, Hf)``.
+    """
+    g = GRAVITY_W
+    Hc = Hc.copy()
+    for j in range(Hc.shape[0]):
+        u = np.concatenate([skew3(p_f - p_lin[j]) @ g, R_lin[j].T @ g])
+        Hc[j] = _project_out(Hc[j], u, np.zeros(2))
+    return Hc, -Hc[:, :, :3]
 
 
 def _augment(P: FloatArray) -> FloatArray:
@@ -336,6 +401,9 @@ def _feature_rows(obs: list[tuple[int, FloatArray]], clones: list[_Clone], col: 
         gate.tri_fail += 1
         return None
     z_hat, Hc, Hf = feature_jacobians(R_WB, p_WB, calib.R_BC, calib.p_BC, p_f)
+    if mc.observability_constrained:
+        Hc, Hf = constrain_feature_jacobians(Hc, np.array([clones[i].p_lin for i in idx]),
+                                             np.array([clones[i].R_lin for i in idx]), p_f)
     m = len(idx)
     r = (xy - z_hat).ravel()
     Hx = np.zeros((2 * m, P.shape[0]))
@@ -424,6 +492,7 @@ def run_msckf(inputs: EstimatorInputs3D, features: CameraFeatureStream, calib: C
     next_cid = 0
     dts = np.diff(imu.t_ns) / 1e9
     q_cache: dict[float, FloatArray] = {}
+    lin = (x[0].copy(), x[1].copy(), rotmat(x[2]))  # last propagated (p, v, R): the null-space linearization point
     for k in range(n):
         if k > 0:
             dt = dts[k - 1]
@@ -435,6 +504,10 @@ def run_msckf(inputs: EstimatorInputs3D, features: CameraFeatureStream, calib: C
             w0, w1 = imu.gyro[k - 1] - bg, imu.gyro[k] - bg
             p1, v1, q1 = strapdown_step(p, v, q, f0, w0, f1, w1, dt)
             F = error_transition(q, q1, f0, f1, 0.5 * (w0 + w1), dt)
+            if mc.observability_constrained:
+                lin_new = (p1, v1, rotmat(q1))
+                F = constrain_transition(F, lin, lin_new, dt)
+                lin = lin_new
             P[:N_ERR, :N_ERR] = F @ P[:N_ERR, :N_ERR] @ F.T + Qd
             if P.shape[0] > N_ERR:
                 P[:N_ERR, N_ERR:] = F @ P[:N_ERR, N_ERR:]
@@ -443,7 +516,7 @@ def run_msckf(inputs: EstimatorInputs3D, features: CameraFeatureStream, calib: C
         f = frame_at[k]
         if f >= 0:
             P = _augment(P)
-            clones.append(_Clone(next_cid, x[0].copy(), x[2].copy()))
+            clones.append(_Clone(next_cid, x[0].copy(), x[2].copy(), lin[0].copy(), lin[2].copy()))
             next_cid += 1
             ids, xy = features.ids[f], features.xy[f]
             if mc.zupt_max_disparity_px > 0.0 and f > 0:

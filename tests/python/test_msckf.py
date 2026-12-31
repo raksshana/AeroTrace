@@ -13,7 +13,7 @@ import pytest
 
 from aerotrace.config import ConfigError
 from aerotrace.config_vision import camera_sim_from_dict, load_msckf_sim_config, msckf_from_dict
-from aerotrace.estimation.eskf3d import N_ERR
+from aerotrace.estimation.eskf3d import N_ERR, error_transition
 from aerotrace.estimation.linear_kf import chi2_2dof_quantile, chi2_3dof_quantile
 from aerotrace.estimation.msckf import (
     MsckfConfig,
@@ -22,6 +22,8 @@ from aerotrace.estimation.msckf import (
     _feature_rows,
     _Gate,
     chi2_quantile,
+    constrain_feature_jacobians,
+    constrain_transition,
     feature_jacobians,
     run_msckf,
     triangulate,
@@ -32,7 +34,7 @@ from aerotrace.experiments.run_msckf_sim import no_fixes
 from aerotrace.geometry import quat_exp, quat_multiply, quat_to_rotmat
 from aerotrace.simulation.camera3d import R_BC_FORWARD, CameraSimConfig, simulate_camera
 from aerotrace.simulation.scenario3d import build_scenario3d
-from aerotrace.types3d import CameraFeatureStream
+from aerotrace.types3d import GRAVITY_W, CameraFeatureStream
 
 REPO = Path(__file__).resolve().parents[2]
 CFG = REPO / "configs" / "msckf_sim.yaml"
@@ -130,7 +132,8 @@ def test_null_space_residual_vanishes_for_consistent_clones_and_detects_a_pose_e
     rng = np.random.default_rng(5)
     calib = CameraSimConfig().calibration()
     p_f = np.array([30.0, 1.0, 2.0])
-    clones = [_Clone(i, np.array([0.0, 0.4 * i, 0.1 * i]), quat_exp(rng.normal(0, 0.02, 3))) for i in range(4)]
+    poses = [(np.array([0.0, 0.4 * i, 0.1 * i]), quat_exp(rng.normal(0, 0.02, 3))) for i in range(4)]
+    clones = [_Clone(i, p, q, p.copy(), quat_to_rotmat(q)) for i, (p, q) in enumerate(poses)]
     obs = []
     for c in clones:
         R = quat_to_rotmat(c.q)
@@ -145,10 +148,97 @@ def test_null_space_residual_vanishes_for_consistent_clones_and_detects_a_pose_e
     assert np.max(np.abs(r_o)) < 1e-9
     assert np.all(H_o[:, :N_ERR] == 0.0)  # constraints act on the clones only
     # move one clone by 1 m across the line of sight (~15 px at 30 m): the projected residual must see it
-    clones[2] = _Clone(2, clones[2].p + np.array([0.0, 0.0, 1.0]), clones[2].q)
+    c2 = clones[2]
+    clones[2] = _Clone(2, c2.p + np.array([0.0, 0.0, 1.0]), c2.q, c2.p_lin + np.array([0.0, 0.0, 1.0]), c2.R_lin)
     g2 = _Gate()
     out = _feature_rows(obs, clones, col, P, calib, sigma, MsckfConfig(gate_prob=0.999999), g2, 0)
     assert g2.d2[0] > 50.0 and out is None
+
+
+def _skew(a: np.ndarray) -> np.ndarray:
+    return np.array([[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]])
+
+
+def _yaw_direction(p: np.ndarray, v: np.ndarray, R: np.ndarray) -> np.ndarray:
+    """Error-state change (15) from rotating the world by a unit angle about gravity."""
+    n = np.zeros(N_ERR)
+    n[0:3], n[3:6], n[6:9] = -_skew(p) @ GRAVITY_W, -_skew(v) @ GRAVITY_W, R.T @ GRAVITY_W
+    return n
+
+
+def test_constrained_transition_carries_the_heading_direction_exactly() -> None:
+    rng = np.random.default_rng(11)
+    q0, w, dt = quat_exp(rng.normal(size=3)), rng.normal(0, 0.5, 3), 0.005
+    q1 = quat_multiply(q0, quat_exp(w * dt))
+    F = error_transition(q0, q1, rng.normal(size=3), rng.normal(size=3), w, dt)
+    # linearization points that differ from what F was built at (as after an update)
+    old = (rng.normal(size=3), rng.normal(size=3), quat_to_rotmat(quat_multiply(q0, quat_exp(rng.normal(0, 0.05, 3)))))
+    new = (rng.normal(size=3), rng.normal(size=3), quat_to_rotmat(q1))
+    assert np.max(np.abs(F @ _yaw_direction(*old) - _yaw_direction(*new))) > 1e-2  # unconstrained F breaks it
+    Fc = constrain_transition(F, old, new, dt)
+    np.testing.assert_allclose(Fc @ _yaw_direction(*old), _yaw_direction(*new), atol=1e-12)
+    shift = np.zeros((N_ERR, 3))
+    shift[0:3] = np.eye(3)
+    np.testing.assert_allclose(Fc @ shift, shift, atol=1e-15)  # a world shift stays a world shift
+    changed = np.argwhere(np.abs(Fc - F) > 0)
+    assert set(map(tuple, changed)) <= {(r, c) for r in range(9) for c in range(6, 9)}  # only the attitude columns
+
+
+def _feature_case(rng: np.random.Generator, lin_offset: float) -> tuple[list[_Clone], list, CameraSimConfig]:
+    calib = CameraSimConfig().calibration()
+    p_f = np.array([12.0, 1.0, 2.0])
+    clones, obs = [], []
+    for i in range(5):
+        p, q = np.array([0.0, 0.5 * i, 0.1 * i]), quat_exp(rng.normal(0, 0.05, 3))
+        # the pose estimate when the clone was taken (before later updates moved it)
+        p_lin = p + rng.normal(0, lin_offset, 3)
+        R_lin = quat_to_rotmat(quat_multiply(q, quat_exp(rng.normal(0, lin_offset, 3))))
+        clones.append(_Clone(i, p, q, p_lin, R_lin))
+        pc = calib.R_BC.T @ (quat_to_rotmat(q).T @ (p_f - p) - calib.p_BC)
+        obs.append((i, pc[:2] / pc[2] + rng.normal(0, 1.0 / 458, 2)))
+    return clones, obs, calib
+
+
+def test_constrained_camera_updates_carry_no_heading_or_position_information() -> None:
+    """A world rotation about gravity, or a world shift, of the clones' linearization
+    points must be invisible to the projected camera rows (H_o N = 0); without the
+    constraint the rows leak heading information whenever clones were updated
+    after they were taken."""
+    rng = np.random.default_rng(3)
+    clones, obs, calib = _feature_case(rng, lin_offset=0.02)
+    col = {c.cid: i for i, c in enumerate(clones)}
+    P = np.eye(N_ERR + 6 * len(clones)) * 1e-2
+    N_yaw = np.zeros(P.shape[0])
+    N_shift = np.zeros((P.shape[0], 3))
+    N_shift[0:3] = np.eye(3)
+    for i, c in enumerate(clones):
+        c0 = N_ERR + 6 * i
+        N_yaw[c0:c0 + 3], N_yaw[c0 + 3:c0 + 6] = -_skew(c.p_lin) @ GRAVITY_W, c.R_lin.T @ GRAVITY_W
+        N_shift[c0:c0 + 3] = np.eye(3)
+    sigma = 1.0 / calib.intrinsics.fx
+    leak = {}
+    for oc in (True, False):
+        mc = MsckfConfig(gate_prob=1 - 1e-12, observability_constrained=oc)
+        _, H_o = _feature_rows(obs, clones, col, P, calib, sigma, mc, _Gate(), 0)
+        scale = np.abs(H_o).max() * np.abs(N_yaw).max()
+        leak[oc] = np.abs(H_o @ N_yaw).max() / scale
+        assert np.abs(H_o @ N_shift).max() < 1e-12 * np.abs(H_o).max()
+    assert leak[True] < 1e-12
+    assert leak[False] > 1e-4
+
+
+def test_constraint_changes_nothing_when_clones_were_never_corrected() -> None:
+    """At the linearization point the true Jacobians already satisfy the
+    constraint, so the adjustment must be a no-op there."""
+    rng = np.random.default_rng(4)
+    clones, _, calib = _feature_case(rng, lin_offset=0.0)
+    R = np.array([quat_to_rotmat(c.q) for c in clones])
+    p = np.array([c.p for c in clones])
+    p_f = np.array([12.0, 1.0, 2.0])
+    _, Hc, Hf = feature_jacobians(R, p, calib.R_BC, calib.p_BC, p_f)
+    Hc2, Hf2 = constrain_feature_jacobians(Hc, p, R, p_f)
+    np.testing.assert_allclose(Hc2, Hc, atol=1e-9 * np.abs(Hc).max())
+    np.testing.assert_allclose(Hf2, Hf, atol=1e-9 * np.abs(Hf).max())
 
 
 def test_augment_copies_the_pose_block_into_the_clone() -> None:
@@ -214,6 +304,9 @@ def test_config_sections_reject_unknown_and_invalid_values() -> None:
         msckf_from_dict({"gate_prob": 1.5})
     with pytest.raises(ConfigError):
         camera_sim_from_dict({"box_min": [0, 0]})
+    assert msckf_from_dict({"observability_constrained": False}).observability_constrained is False
+    with pytest.raises(ConfigError, match="true or false"):
+        msckf_from_dict({"observability_constrained": 1})
 
 
 # --------------------------------------------------------------------------- end to end
