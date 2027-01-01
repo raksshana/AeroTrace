@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from aerotrace.datasets.euroc_scenario import EurocRunConfig
 
 _TUPLE_FIELDS = {"p_BC", "box_min", "box_max"}
+EUROC_MODES = {"mono", "stereo", "stereo_no_rest"}
 
 
 def _section(cls: type, d: Any, name: str) -> Any:
@@ -103,6 +104,11 @@ class MsckfEurocConfig:
         initial_position_std: initial position error std (m), drawn and declared.
         windows: sliding-window lengths to compare (``max_clones``).
         msckf: camera settings (``max_clones`` is taken from ``windows``).
+        modes: camera set-ups to compare: ``mono`` (cam0), ``stereo``
+            (cam0 + cam1) and ``stereo_no_rest`` (stereo with rest detection
+            switched off).
+        max_epipolar_px: stereo matches farther than this (Sampson distance,
+            px) from the calibrated epipolar constraint are discarded.
     """
 
     runs: tuple[tuple[Path, EurocRunConfig, FilterConfig3D], ...]
@@ -110,6 +116,8 @@ class MsckfEurocConfig:
     initial_position_std: float
     windows: tuple[int, ...]
     msckf: MsckfConfig
+    modes: tuple[str, ...] = ("mono",)
+    max_epipolar_px: float = 1.0
 
 
 def load_msckf_euroc_config(path: str | Path) -> MsckfEurocConfig:
@@ -119,7 +127,8 @@ def load_msckf_euroc_config(path: str | Path) -> MsckfEurocConfig:
     with open(path, encoding="utf-8") as fh:
         raw = yaml.safe_load(fh)
     d = _take(raw if isinstance(raw, dict) else None,
-              {"runs", "imu_noise_scale", "initial_position_std", "windows", "msckf"}, "<root>")
+              {"runs", "imu_noise_scale", "initial_position_std", "windows", "msckf", "modes",
+               "max_epipolar_px"}, "<root>")
     try:
         runs = []
         for r in d["runs"]:
@@ -134,6 +143,10 @@ def load_msckf_euroc_config(path: str | Path) -> MsckfEurocConfig:
         raise ConfigError("need at least one run and integer windows >= 3")
     if "max_clones" in ms:
         raise ConfigError("'msckf.max_clones' is set by 'windows' here")
+    modes = tuple(d.get("modes", ["mono"]) or [])
+    if not modes or len(set(modes)) != len(modes) or not set(modes) <= EUROC_MODES:
+        raise ConfigError(f"'modes' must be distinct entries of {sorted(EUROC_MODES)}")
     return MsckfEurocConfig(runs=tuple(runs), imu_noise_scale=_positive(d["imu_noise_scale"], "imu_noise_scale"),
                             initial_position_std=_positive(d["initial_position_std"], "initial_position_std"),
-                            windows=windows, msckf=msckf_from_dict(ms))
+                            windows=windows, msckf=msckf_from_dict(ms), modes=modes,
+                            max_epipolar_px=_positive(d.get("max_epipolar_px", 1.0), "max_epipolar_px"))

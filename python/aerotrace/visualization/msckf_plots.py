@@ -76,11 +76,14 @@ def plot_msckf_sim(res: dict) -> Figure:
     return fig
 
 
-WINDOW_COLORS = ("#2a78d6", "#eb6834", "#1baf7a", "#8a5cd6")
+VARIANT_COLORS = ("#2a78d6", "#eb6834", "#1baf7a", "#8a5cd6", "#c8a400", "#d63a8a")
 
 
 def plot_msckf_euroc(res: dict) -> Figure:
-    """One row per sequence: top view, position error and heading error, one colour per window length."""
+    """One row per sequence: top view, position error and heading error, one colour per (camera mode, window).
+
+    ``stereo_no_rest`` is left out: it lies on top of ``stereo`` (see the summary table).
+    """
     names = list(res)
     with plt.rc_context(_RC):
         fig, axes = plt.subplots(len(names), 3, figsize=(16, 4.6 * len(names)), layout="constrained", squeeze=False)
@@ -90,12 +93,12 @@ def plot_msckf_euroc(res: dict) -> Figure:
             for a in row:
                 _style(a)
             a_top.plot(r["ref_position"][:, 0], r["ref_position"][:, 1], color=TRUTH, lw=2.2, label="reference")
-            for c, (w, pw) in zip(WINDOW_COLORS, r["windows"].items()):
-                lab = f"window {w} ({w / 20:.1f} s)"
-                a_top.plot(pw["position0"][:, 0], pw["position0"][:, 1], color=c, lw=1.1, ls="--",
-                           label=f"MSCKF, {lab}, first seed")
-                _band(a_pos, r["t"], pw["pos_err"], c, f"MSCKF, {lab}")
-                _band(a_head, r["t"], pw["head"], c, f"MSCKF, {lab}")
+            shown = {k: v for k, v in r["variants"].items() if v["mode"] != "stereo_no_rest"}
+            for c, (key, pv) in zip(VARIANT_COLORS, shown.items()):
+                a_top.plot(pv["position0"][:, 0], pv["position0"][:, 1], color=c, lw=1.1, ls="--",
+                           label=f"{key}, first seed")
+                _band(a_pos, r["t"], pv["pos_err"], c, key)
+                _band(a_head, r["t"], pv["head"], c, key)
             a_top.set_aspect("equal", adjustable="datalim")
             a_top.set_xlabel("x (m)")
             a_top.set_ylabel("y (m)")
@@ -109,7 +112,7 @@ def plot_msckf_euroc(res: dict) -> Figure:
             a_head.set_xlabel("Time (s)")
             a_head.set_ylabel("Heading error (deg)")
             a_head.set_ylim(bottom=0)
-            a_head.set_title(f"{name}: heading error (camera cannot observe it)")
+            a_head.set_title(f"{name}: heading error (cameras cannot observe it)")
             a_head.legend(fontsize=7, loc="upper left")
-        fig.suptitle("MSCKF on EuRoC: real IMU + real camera, no position fixes", fontsize=12, fontweight="bold")
+        fig.suptitle("MSCKF on EuRoC: real IMU + real cameras, no position fixes", fontsize=12, fontweight="bold")
     return fig

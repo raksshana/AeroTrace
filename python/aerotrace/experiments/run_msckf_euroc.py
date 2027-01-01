@@ -1,11 +1,14 @@
-"""MSCKF on real EuRoC data: real IMU + real camera, no position fixes (needs the ``vision`` extra).
+"""MSCKF on real EuRoC data: real IMU + real cameras, no position fixes (needs the ``vision`` extra).
 
 Usage::
 
     python -m aerotrace.experiments.run_msckf_euroc --config configs/msckf_euroc.yaml --trials 10
 
 For each sequence: the KLT tracker runs once on cam0 over the run window
-(images only), then the MSCKF runs per seed and per window length. Seeds
+(images only; with a stereo mode, each feature is also matched into cam1),
+then the MSCKF runs per camera mode (``mono``, ``stereo``,
+``stereo_no_rest``), window length and seed. The left tracks are the same
+in every mode, so the modes differ only in the camera data used. Seeds
 change only the synthetic start (heading-aid error, initial position
 error); the IMU and images are the same real recording every time.
 
@@ -50,11 +53,16 @@ DECIMATE = 20  # 10 Hz series
 
 
 def _job(args: tuple) -> dict:
-    run_cfg, fc, mc, scale, pos_std, seed, window, feats, calib = args
+    run_cfg, fc, mc, scale, pos_std, seed, window, mode, feats, calib, calib_right = args
     seq = load_euroc(run_cfg.path)
     s = build_euroc_scenario(seq, dataclasses.replace(run_cfg, seed=seed, position_std=pos_std))
     inputs = no_fixes(s.inputs)
-    h, st = run_msckf(inputs, feats, calib, scaled(fc, scale), dataclasses.replace(mc, max_clones=window))
+    mc = dataclasses.replace(mc, max_clones=window)
+    if mode == "mono":
+        feats, calib_right = dataclasses.replace(feats, xy_right=None), None
+    elif mode == "stereo_no_rest":
+        mc = dataclasses.replace(mc, zupt_max_disparity_px=0.0)
+    h, st = run_msckf(inputs, feats, calib, scaled(fc, scale), mc, calib_right=calib_right)
     ref = s.reference
     e = position_errors3(ref, h)
     dist = float(np.sum(np.linalg.norm(np.diff(ref.position, axis=0), axis=1)))
@@ -81,42 +89,53 @@ def _job(args: tuple) -> dict:
 
 
 def run(c: MsckfEurocConfig, trials: int, workers: int) -> dict:
+    """Per sequence: results keyed by ``"<mode>, <window> poses"``."""
     out: dict = {}
+    stereo = any(m != "mono" for m in c.modes)
     for path, run_cfg, fc in c.runs:
         seq = load_euroc(run_cfg.path)
         cam = load_euroc_camera(run_cfg.path, "cam0")
+        cam_r = load_euroc_camera(run_cfg.path, "cam1") if stereo else None
         s0 = build_euroc_scenario(seq, run_cfg)
         t_end = s0.t0_ns + int(s0.inputs.imu.t_ns[-1])
-        feats: CameraFeatureStream = track_euroc(cam, s0.t0_ns, t_end)
-        jobs = [(run_cfg, fc, c.msckf, c.imu_noise_scale, c.initial_position_std, run_cfg.seed + i, w, feats,
-                 cam.calibration) for w in c.windows for i in range(trials)]
+        feats: CameraFeatureStream = track_euroc(cam, s0.t0_ns, t_end, cam_right=cam_r,
+                                                 max_epipolar_px=c.max_epipolar_px)
+        combos = [(m, w) for m in c.modes for w in c.windows]
+        jobs = [(run_cfg, fc, c.msckf, c.imu_noise_scale, c.initial_position_std, run_cfg.seed + i, w, m, feats,
+                 cam.calibration, cam_r.calibration if cam_r else None) for m, w in combos for i in range(trials)]
         with ProcessPoolExecutor(workers) as ex:
             res = list(ex.map(_job, jobs))
-        per_window = {}
-        for j, w in enumerate(c.windows):
+        variants = {}
+        for j, (m, w) in enumerate(combos):
             rs = res[j * trials:(j + 1) * trials]
             rows = [r["row"] for r in rs]
-            per_window[w] = {"summary": {k: _summary([r[k] for r in rows]) for k in rows[0]},
-                             "pos_err": np.array([r["pos_err"] for r in rs]),
-                             "head": np.array([r["head"] for r in rs]),
-                             "position0": rs[0]["position"]}
+            variants[f"{m}, {w} poses"] = {"mode": m, "window": w,
+                                           "summary": {k: _summary([r[k] for r in rows]) for k in rows[0]},
+                                           "pos_err": np.array([r["pos_err"] for r in rs]),
+                                           "head": np.array([r["head"] for r in rs]),
+                                           "position0": rs[0]["position"]}
+        matched = (float(np.mean([np.mean(~np.isnan(x[:, 0])) for x in feats.xy_right]))
+                   if feats.xy_right is not None else None)
         out[seq.name] = {"config": str(path), "frames": len(feats), "run_length_s": float(s0.inputs.imu.t_ns[-1] / 1e9),
-                         "t": res[0]["t"], "ref_position": res[0]["ref_position"], "windows": per_window}
+                         "stereo_matched_fraction": matched,
+                         "t": res[0]["t"], "ref_position": res[0]["ref_position"], "variants": variants}
     return out
 
 
 def format_result(res: dict, trials: int) -> str:
     lines = [f"MSCKF on EuRoC: real IMU + real camera, no position fixes, {trials} seeds. median [5th, 95th pct]"]
     for name, r in res.items():
-        lines.append(f"{name}: {r['run_length_s']:.0f} s, {r['frames']} frames")
-        for w, pw in r["windows"].items():
+        sm = r["stereo_matched_fraction"]
+        lines.append(f"{name}: {r['run_length_s']:.0f} s, {r['frames']} frames"
+                     + (f", {100 * sm:.0f} % of features matched in cam1" if sm is not None else ""))
+        for w, pw in r["variants"].items():
             m = pw["summary"]
 
             def f(k: str, p: int = 2) -> str:
                 return f"{m[k]['median']:.{p}f} [{m[k]['p05']:.{p}f}, {m[k]['p95']:.{p}f}]"
 
             lines += [
-                f"  window {w}: RMSE {f('pos_rmse_m')} m; final {f('final_err_m')} m "
+                f"  {w}: RMSE {f('pos_rmse_m')} m; final {f('final_err_m')} m "
                 f"({f('final_err_pct_distance')} % of {m['distance_m']['median']:.0f} m); max {f('max_err_m')} m",
                 f"    tilt {f('tilt_rmse_deg')} deg, heading {f('heading_rmse_deg')} deg (final {f('final_heading_err_deg')}, "
                 f"own 1-sigma {f('final_heading_sd_deg')}); heading NEES (1) {f('mean_nees_heading', 1)}",
@@ -148,13 +167,15 @@ def main(argv: list[str] | None = None) -> int:
     a.output.mkdir(parents=True, exist_ok=True)
     doc = {"trials": a.trials, "config": str(a.config), "imu_noise_scale": c.imu_noise_scale,
            "initial_position_std": c.initial_position_std, "msckf": dataclasses.asdict(c.msckf),
+           "modes": list(c.modes), "max_epipolar_px": c.max_epipolar_px,
            "sequences": {n: {"config": r["config"], "frames": r["frames"], "run_length_s": r["run_length_s"],
-                             "windows": {str(w): pw["summary"] for w, pw in r["windows"].items()}}
+                             "stereo_matched_fraction": r["stereo_matched_fraction"],
+                             "variants": {k: pw["summary"] for k, pw in r["variants"].items()}}
                          for n, r in res.items()},
            "provenance": {"git": _git_revision(), "aerotrace": __version__, "python": platform.python_version(),
                           "numpy": np.__version__,
                           "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                          "data": "real EuRoC IMU and cam0 images; no position fixes; reference used for evaluation only"}}
+                          "data": "real EuRoC IMU and camera images; no position fixes; reference used for evaluation only"}}
     (a.output / "summary.json").write_text(json.dumps(doc, indent=2))
     if not a.no_plots:
         import matplotlib.pyplot as plt

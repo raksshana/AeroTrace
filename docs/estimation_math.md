@@ -1221,6 +1221,40 @@ is applied. The decision uses only the images. One still frame is not
 enough: a vehicle moving slowly past distant walls produces single frames
 with very little image motion (measured on MH_01, see `experiments.md`).
 
+### Stereo: a second camera
+
+A second camera fixed to the body (mounting `R_BC'`, `p_BC'`) sees the same
+feature at the same instant. Its view is one more 2-row measurement of the
+same clone, with the same formulas and its own mounting:
+
+```
+u = R_WBᵀ (p_f - p_WB),    p_C' = R_BC'ᵀ (u - p_BC'),    h' = (X'/Z', Y'/Z')
+∂h'/∂dp = -J' R_BC'ᵀ R_WBᵀ,    ∂h'/∂dθ = J' R_BC'ᵀ [u]x,    ∂h'/∂p_f = J' R_BC'ᵀ R_WBᵀ
+```
+
+A feature seen in `M` clones, `K` of them also by the second camera, gives
+`2(M + K)` rows and `2(M + K) - 3` constraints after the null-space
+projection. Noise is `pixel_std` pixels in each camera, i.e. `pixel_std / fx`
+in that camera's normalized units; second-camera rows are multiplied by
+`fx' / fx` so that every row has the same noise `σ = pixel_std / fx` and the
+projection keeps it at `σ² I`. Triangulation uses all `M + K` rays.
+
+What this adds: the two cameras are `b` apart (EuRoC: 11 cm), so a feature
+has parallax `≈ b / depth` even when the vehicle does not move (1° at 6.3 m).
+Its depth is then known from one instant, and a stationary vehicle's
+clones are constrained relative to each other: **stereo observes
+velocity at rest**, which one camera cannot. Rotating or shifting the
+whole world still changes no image, so heading and absolute position stay
+unobservable, and the observability constraint applies to the second
+camera's rows unchanged (the blind directions are written in terms of the
+body clone, not the camera).
+
+Matching (real images): each tracked left feature is searched for in the
+right image by KLT with a forward-backward check, then kept only if it
+satisfies the calibrated epipolar constraint `x'ᵀ E x = 0`,
+`E = [t]x R` with `(R, t)` the left camera's pose seen from the right camera, to
+within `max_epipolar_px` (Sampson distance, §19).
+
 ### What the camera can and cannot tell the filter
 
 Moving or rotating the whole world about the vertical changes no image,

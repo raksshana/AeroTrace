@@ -32,6 +32,10 @@ error-state filter of ``eskf3d.py``. Full derivation in
   covariance, ``d2 = r_o^T (H_o P H_o^T + sigma^2 I)^-1 r_o``, which is
   chi-squared with ``2M - 3`` DOF for a good track and an honest filter.
   Features above the ``gate_prob`` quantile are rejected (bad tracks).
+* **Stereo** (optional). A second camera's view of a feature is one more
+  2-row measurement of the same clone, with that camera's mounting. Its
+  baseline gives parallax without motion, so depth (and, at rest,
+  velocity) becomes observable from the images.
 * **Window.** At most ``max_clones`` clones are kept; when one more arrives,
   every feature seen in the oldest clone is used (if seen often enough)
   and the oldest clone is removed from the state.
@@ -386,28 +390,43 @@ class _Gate:
         self.tri_fail = 0
 
 
-def _feature_rows(obs: list[tuple[int, FloatArray]], clones: list[_Clone], col: dict[int, int],
-                  P: FloatArray, calib: CameraCalibration, sigma: float, mc: MsckfConfig, gate: _Gate,
+def _feature_rows(obs: list[tuple[int, FloatArray, FloatArray | None]], clones: list[_Clone], col: dict[int, int],
+                  P: FloatArray, calibs: tuple[CameraCalibration, ...], sigma: float, mc: MsckfConfig, gate: _Gate,
                   frame: int) -> tuple[FloatArray, FloatArray] | None:
-    """Null-space-projected residual and Jacobian of one feature, or None (skipped or gated)."""
-    idx = [col[cid] for cid, _ in obs]
-    xy = np.array([o for _, o in obs])
-    R_WB = np.array([rotmat(clones[i].q) for i in idx])
-    p_WB = np.array([clones[i].p for i in idx])
-    R_WC = R_WB @ calib.R_BC
-    p_WC = p_WB + R_WB @ calib.p_BC
+    """Null-space-projected residual and Jacobian of one feature, or None (skipped or gated).
+
+    ``obs``: (clone id, left xy, right xy or None) per frame the feature was
+    seen in. Every camera view is one 2-row measurement. Right-camera rows
+    are scaled by ``fx_right / fx_left`` so that all rows have the same
+    noise ``sigma`` (``pixel_std`` in normalized left-camera units).
+    """
+    meas = [(col[cid], 0, z) for cid, z, _ in obs] + [(col[cid], 1, zr) for cid, _, zr in obs if zr is not None]
+    ci = np.array([m[0] for m in meas])
+    cam = np.array([m[1] for m in meas])
+    xy = np.array([m[2] for m in meas])
+    R_WB = np.array([rotmat(clones[i].q) for i in ci])
+    p_WB = np.array([clones[i].p for i in ci])
+    R_BC = np.array([calibs[c].R_BC for c in cam])
+    p_BC = np.array([calibs[c].p_BC for c in cam])
+    R_WC = R_WB @ R_BC
+    p_WC = p_WB + (R_WB @ p_BC[:, :, None])[:, :, 0]
     p_f = triangulate(R_WC, p_WC, xy, mc)
     if p_f is None:
         gate.tri_fail += 1
         return None
-    z_hat, Hc, Hf = feature_jacobians(R_WB, p_WB, calib.R_BC, calib.p_BC, p_f)
+    m = len(meas)
+    z_hat, Hc, Hf = np.empty((m, 2)), np.empty((m, 2, CLONE_DIM)), np.empty((m, 2, 3))
+    for c in np.unique(cam):
+        k = cam == c
+        z_hat[k], Hc[k], Hf[k] = feature_jacobians(R_WB[k], p_WB[k], calibs[c].R_BC, calibs[c].p_BC, p_f)
     if mc.observability_constrained:
-        Hc, Hf = constrain_feature_jacobians(Hc, np.array([clones[i].p_lin for i in idx]),
-                                             np.array([clones[i].R_lin for i in idx]), p_f)
-    m = len(idx)
-    r = (xy - z_hat).ravel()
+        Hc, Hf = constrain_feature_jacobians(Hc, np.array([clones[i].p_lin for i in ci]),
+                                             np.array([clones[i].R_lin for i in ci]), p_f)
+    w = np.array([calibs[c].intrinsics.fx / calibs[0].intrinsics.fx for c in cam])
+    r = ((xy - z_hat) * w[:, None]).ravel()
+    Hc, Hf = Hc * w[:, None, None], Hf * w[:, None, None]
     Hx = np.zeros((2 * m, P.shape[0]))
-    for j, i in enumerate(idx):
+    for j, i in enumerate(ci):
         c0 = N_ERR + CLONE_DIM * i
         Hx[2 * j:2 * j + 2, c0:c0 + CLONE_DIM] = Hc[j]
     Q, _ = np.linalg.qr(Hf.reshape(2 * m, 3), mode="complete")
@@ -452,7 +471,8 @@ def _update(x: NominalState, clones: list[_Clone], P: FloatArray, rows: list[tup
 
 
 def run_msckf(inputs: EstimatorInputs3D, features: CameraFeatureStream, calib: CameraCalibration,
-              fc: FilterConfig3D, mc: MsckfConfig, label: str = "MSCKF") -> tuple[EskfHistory3D, MsckfStats]:
+              fc: FilterConfig3D, mc: MsckfConfig, label: str = "MSCKF",
+              calib_right: CameraCalibration | None = None) -> tuple[EskfHistory3D, MsckfStats]:
     """Replay IMU and camera features through the MSCKF.
 
     At each IMU time: predict; if a frame was taken at exactly that time,
@@ -462,10 +482,17 @@ def run_msckf(inputs: EstimatorInputs3D, features: CameraFeatureStream, calib: C
     inputs without them). The returned history has the IMU part of P;
     ``updated`` marks frames with at least one accepted feature; the
     innovation fields are NaN (camera residuals are per feature, in ``MsckfStats``).
+
+    Stereo: if ``features.xy_right`` is given, ``calib_right`` must be too;
+    every right-camera view of a feature adds a measurement (same clone
+    pose, the right camera's mounting).
     """
     imu, ini = inputs.imu, inputs.initial
     if len(inputs.fixes):
         raise ValueError("run_msckf uses camera features only; pass inputs without position fixes")
+    if (features.xy_right is None) != (calib_right is None):
+        raise ValueError("stereo needs both features.xy_right and calib_right")
+    calibs = (calib,) if calib_right is None else (calib, calib_right)
     n = imu.t_ns.size
     frame_at = np.full(n, -1, dtype=np.int64)
     if len(features):
@@ -487,7 +514,7 @@ def run_msckf(inputs: EstimatorInputs3D, features: CameraFeatureStream, calib: C
                        np.zeros(3) if ini.gyro_bias is None else ini.gyro_bias.copy())
     P = initial_covariance(inputs, fc)
     clones: list[_Clone] = []
-    tracks: dict[int, list[tuple[int, FloatArray]]] = {}
+    tracks: dict[int, list[tuple[int, FloatArray, FloatArray | None]]] = {}
     gate = _Gate()
     next_cid = 0
     dts = np.diff(imu.t_ns) / 1e9
@@ -529,8 +556,10 @@ def run_msckf(inputs: EstimatorInputs3D, features: CameraFeatureStream, calib: C
                     Hv[:, 3:6] = _I3
                     x, P = _update(x, clones, P, [(-x[1], Hv)], mc.zupt_velocity_std**2)
                     zupt[f] = True
-            for fid, z in zip(ids.tolist(), xy):
-                tracks.setdefault(fid, []).append((clones[-1].cid, z))
+            xr = features.xy_right[f] if features.xy_right is not None else None
+            for j, (fid, z) in enumerate(zip(ids.tolist(), xy)):
+                zr = None if xr is None or np.isnan(xr[j, 0]) else xr[j]
+                tracks.setdefault(fid, []).append((clones[-1].cid, z, zr))
             seen = set(ids.tolist())
             finished = [fid for fid in tracks if fid not in seen]
             use = [fid for fid in finished if len(tracks[fid]) >= mc.min_observations]
@@ -544,7 +573,7 @@ def run_msckf(inputs: EstimatorInputs3D, features: CameraFeatureStream, calib: C
                         if fid in seen and obs[0][0] == oldest and len(obs) >= mc.min_observations]
             col = {c.cid: i for i, c in enumerate(clones)}
             rows = [r for fid in use
-                    if (r := _feature_rows(tracks.pop(fid), clones, col, P, calib, sigma, mc, gate, int(f))) is not None]
+                    if (r := _feature_rows(tracks.pop(fid), clones, col, P, calibs, sigma, mc, gate, int(f))) is not None]
             if rows:
                 x, P = _update(x, clones, P, rows, sigma**2)
                 updated[k] = True

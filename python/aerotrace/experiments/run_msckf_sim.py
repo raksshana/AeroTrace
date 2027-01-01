@@ -58,7 +58,8 @@ def seed_job(args: tuple[MsckfSimConfig, int]) -> dict:
     s = build_scenario3d(dataclasses.replace(c.scenario, seed=seed))
     inputs = no_fixes(s.inputs)
     feats, _ = simulate_camera(s.truth, c.camera, seed)
-    h, st = run_msckf(inputs, feats, c.camera.calibration(), c.imu_filter, c.msckf)
+    h, st = run_msckf(inputs, feats, c.camera.calibration(), c.imu_filter, c.msckf,
+                      calib_right=c.camera.calibration_right())
     truth = s.truth
     e = position_errors3(truth, h)
     dist = float(np.sum(np.linalg.norm(np.diff(truth.position, axis=0), axis=1)))

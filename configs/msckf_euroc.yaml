@@ -1,4 +1,4 @@
-# MSCKF on real EuRoC data: real IMU + real camera images, NO position fixes.
+# MSCKF on real EuRoC data: real IMU + real camera images (one or two cameras), NO position fixes.
 #
 # Each run file supplies the sequence, the at-rest alignment and the IMU noise
 # model; its position-fix settings are not used. The reference trajectory is
@@ -22,8 +22,15 @@ initial_position_std: 0.05   # m
 # Sliding-window lengths compared (camera poses kept; 20 Hz images).
 windows: [10, 20]
 
+# Camera set-ups compared: cam0 alone, cam0 + cam1 (stereo), and stereo with
+# the rest detection switched off. The left tracks are identical in all three.
+modes: [mono, stereo, stereo_no_rest]
+# Stereo matches must agree with the calibrated left/right geometry to 1 px
+# (Sampson distance). Measured on MH_01: median 0.09 px, 97 % below 1 px.
+max_epipolar_px: 1.0
+
 msckf:
-  pixel_std: 0.7               # px; camera NIS per DOF ~1 on MH_01 (filter-side tuning)
+  pixel_std: 0.7               # px; camera NIS per DOF ~1 on MH_01, mono (filter-side tuning; not re-tuned for stereo)
   min_observations: 3
   gate_prob: 0.99
   min_parallax_deg: 1.0

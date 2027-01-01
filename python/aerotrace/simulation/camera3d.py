@@ -56,6 +56,11 @@ class CameraSimConfig:
         min_range_m, max_range_m: depth range at which points are observed.
         border_px: image margin.
         track_loss_prob: per-frame probability that a track is lost.
+        stereo_baseline_m: 0 for one camera; otherwise a second, identical
+            camera with the same orientation, this far along the first
+            camera's +x axis (to its right), like a rectified stereo rig.
+            Features are tracked in the left camera; the right camera
+            reports them where it sees them (independent pixel noise).
     """
 
     rate_hz: float = 20.0
@@ -75,12 +80,15 @@ class CameraSimConfig:
     max_range_m: float = 60.0
     border_px: float = 8.0
     track_loss_prob: float = 0.02
+    stereo_baseline_m: float = 0.0
 
     def __post_init__(self) -> None:
         if not (self.rate_hz > 0 and self.pixel_std >= 0 and self.n_landmarks >= 1 and self.clearance_m >= 0):
             raise ValueError("need rate_hz > 0, pixel_std >= 0, n_landmarks >= 1, clearance_m >= 0")
         if not 0.0 < self.min_range_m < self.max_range_m or not 0.0 <= self.track_loss_prob < 1.0:
             raise ValueError("need 0 < min_range_m < max_range_m and 0 <= track_loss_prob < 1")
+        if not self.stereo_baseline_m >= 0.0:
+            raise ValueError("stereo_baseline_m must be >= 0")
         if any(lo >= hi for lo, hi in zip(self.box_min, self.box_max)):
             raise ValueError("box_min must be below box_max on every axis")
 
@@ -88,6 +96,14 @@ class CameraSimConfig:
         intr = PinholeRadTan(self.fx, self.fy, self.cx, self.cy, 0.0, 0.0, 0.0, 0.0, self.width, self.height)
         return CameraCalibration("sim_cam", intr, R_BC_FORWARD.copy(), np.array(self.p_BC, dtype=np.float64),
                                  self.rate_hz)
+
+    def calibration_right(self) -> CameraCalibration | None:
+        """The second camera of a stereo rig, or None for a single camera."""
+        if self.stereo_baseline_m == 0.0:
+            return None
+        left = self.calibration()
+        p = left.p_BC + left.R_BC @ np.array([self.stereo_baseline_m, 0.0, 0.0])
+        return CameraCalibration("sim_cam_right", left.intrinsics, left.R_BC.copy(), p, self.rate_hz)
 
 
 def place_landmarks(truth: GroundTruth3D, cfg: CameraSimConfig, rng: np.random.Generator) -> FloatArray:
@@ -120,9 +136,10 @@ def simulate_camera(truth: GroundTruth3D, cfg: CameraSimConfig, seed: int,
         raise ValueError("camera rate must divide a uniform IMU rate")
     frames = np.arange(0, truth.t_ns.size, int(round(dec)))
     R_WB = quat_to_rotmat(truth.orientation[frames])
+    right = cfg.calibration_right()
     track = np.full(landmarks.shape[0], -1, dtype=np.int64)
     next_id = 0
-    ids_out, xy_out = [], []
+    ids_out, xy_out, xyr_out = [], [], []
     for j, k in enumerate(frames):
         R_WC = R_WB[j] @ calib.R_BC
         p_WC = truth.position[k] + R_WB[j] @ calib.p_BC
@@ -139,5 +156,17 @@ def simulate_camera(truth: GroundTruth3D, cfg: CameraSimConfig, seed: int,
         next_id += int(new.sum())
         ids_out.append(track[vis].copy())
         xy_out.append(intr.pixel_to_normalized(uv[vis]))
-    stream = CameraFeatureStream(t_ns=truth.t_ns[frames].copy(), ids=tuple(ids_out), xy=tuple(xy_out))
+        if right is not None:
+            p_WR = truth.position[k] + R_WB[j] @ right.p_BC
+            pr = (landmarks[vis] - p_WR) @ R_WC
+            noise = rngs["pixel_noise_right"].normal(0.0, cfg.pixel_std, (pr.shape[0], 2))
+            uvr = np.full((pr.shape[0], 2), np.nan)
+            ok = pr[:, 2] >= cfg.min_range_m
+            uvr[ok] = intr.project(pr[ok]) + noise[ok]
+            ok &= intr.in_image(uvr, cfg.border_px)
+            xyr = np.full((pr.shape[0], 2), np.nan)
+            xyr[ok] = intr.pixel_to_normalized(uvr[ok])
+            xyr_out.append(xyr)
+    stream = CameraFeatureStream(t_ns=truth.t_ns[frames].copy(), ids=tuple(ids_out), xy=tuple(xy_out),
+                                 xy_right=tuple(xyr_out) if right is not None else None)
     return stream, landmarks

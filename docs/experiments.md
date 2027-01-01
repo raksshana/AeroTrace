@@ -1373,9 +1373,31 @@ pitch case is a test):
    Applying only one half of the constraint (prediction or camera rows) is
    worse than either the full constraint or none (heading NEES 29–40).
 
-Figure: `results/msckf_sim/msckf_sim.png`.
+**Stereo** (`configs/msckf_sim_stereo.yaml`: identical, plus a second camera
+11 cm to the right with its own 1 px noise; same seeds, so the left camera's
+data are identical; measured, 50 seeds):
 
-## MSCKF on real EuRoC data (real IMU + real camera, no position fixes)
+```bash
+.venv/bin/python -m aerotrace.experiments.run_msckf_sim --config configs/msckf_sim_stereo.yaml --trials 50 --output results/msckf_sim_stereo
+```
+
+| Metric | One camera | Stereo |
+|---|---|---|
+| Position RMSE | 0.75 [0.44, 1.07] m | **0.54** [0.32, 0.92] m |
+| Final error (% of distance) | 0.52 m (0.085 %) | **0.40** m (0.066 %) |
+| Tilt / heading RMSE | 0.133° / 0.488° | 0.109° / 0.440° |
+| Mean NEES position / velocity / attitude (3) | 2.98 / 2.80 / 2.77 | 2.71 / 2.66 / 2.75 |
+| Camera NIS per DOF (1) | 1.005 | 1.004 |
+
+5. **Stereo cuts the error by about a quarter and stays honest.** Most
+   landmarks here are 5–60 m away, where an 11 cm baseline adds little
+   parallax, so the gain comes mainly from the extra views. Heading is
+   still unobservable and its error barely changes.
+
+Figure: `results/msckf_sim/msckf_sim.png` (stereo:
+`results/msckf_sim_stereo/msckf_sim.png`).
+
+## MSCKF on real EuRoC data (real IMU + real cameras, no position fixes)
 
 **Question.** Does the MSCKF work on the real recordings, with real
 tracking errors, real IMU noise and no position fixes at all?
@@ -1395,7 +1417,12 @@ tracking errors, real IMU noise and no position fixes at all?
   initial position = reference + 0.05 m random error (the start defines the
   origin). Seeds change only those two draws.
 * **Tracking:** the KLT tracker of the camera geometry check (150 corners,
-  forward-backward check), run once per flight on the images only.
+  forward-backward check), run once per flight on the images only. For
+  stereo, each left feature is also found in the cam1 image (KLT with the
+  forward-backward check) and kept if it is within 1 px (Sampson distance)
+  of the calibrated epipolar constraint: on MH_01 real matches have a median
+  of 0.09 px and 97 % are below 1 px. 82 % (MH_01) and 78 % (V1_01) of
+  features get a right match. The left tracks are identical in every mode.
 * **Filter settings** and how they were chosen:
   * IMU noise ×8: selected earlier by the position-fix NIS on MH_01; not re-tuned.
   * Pixel noise 0.7 px: the camera NIS per DOF is 0.48 at 1 px and 1.7 at
@@ -1413,10 +1440,15 @@ tracking errors, real IMU noise and no position fixes at all?
   * Observability constraint on (heading and absolute position kept
     unobservable, `estimation_math.md` §20). The standard filter without it
     is compared below.
+  * Camera modes: `mono` (cam0), `stereo` (cam0 + cam1, same settings,
+    pixel noise not re-tuned) and `stereo_no_rest` (stereo with the rest
+    detection off).
 * **Evaluation** against the dataset reference, with **no trajectory
   alignment**: the errors include the start's position and heading error.
 
 ### Results (measured, 10 seeds; median [5th, 95th percentile])
+
+**One camera (`mono`):**
 
 | | MH_01, 10 poses | MH_01, 20 poses | V1_01, 10 poses | V1_01, 20 poses |
 |---|---|---|---|---|
@@ -1431,6 +1463,24 @@ tracking errors, real IMU noise and no position fixes at all?
 | Camera NIS per DOF (ideal 1) | 0.94 | 1.46 | 1.05 | 1.90 |
 | Features passing the gate | 93 % | 88 % | 94 % | 87 % |
 | IMU-only strapdown final error | 4920 m | 4920 m | 2300 m | 2300 m |
+
+**Stereo (`stereo`):**
+
+| | MH_01, 10 poses | MH_01, 20 poses | V1_01, 10 poses | V1_01, 20 poses |
+|---|---|---|---|---|
+| Position RMSE | **0.24** [0.19, 0.46] m | 0.38 [0.31, 0.62] m | 0.33 [0.18, 0.39] m | **0.13** [0.09, 0.19] m |
+| Final error | 0.26 m (0.36 %) | 0.22 m (0.31 %) | 0.12 m (0.21 %) | 0.11 m (0.18 %) |
+| Maximum error | 0.44 m | 0.84 m | 0.59 m | 0.26 m |
+| Heading RMSE (final) | 1.3° (1.1°) | 4.2° (7.7°) | 2.5° (3.5°) | 3.4° (1.9°) |
+| Filter's own final heading 1σ | 1.2° | 0.8° | 1.2° | 0.8° |
+| Mean heading NEES (ideal 1) | **1.1** | 21.3 | 3.5 | 10.1 |
+| Mean NEES pos / vel / att (ideal 3) | 9.8 / 8.3 / 16.6 | 11.2 / 10.5 / 35.9 | 14.2 / 20.5 / 1033 | 5.2 / 8.0 / 1321 |
+| Camera NIS per DOF (ideal 1) | 0.70 | 1.24 | 1.31 | 2.27 |
+| Features passing the gate | 92 % | 86 % | 91 % | 85 % |
+
+**Stereo without rest detection (`stereo_no_rest`):** the same as `stereo`
+to within 0.02 m in every column (RMSE 0.23 / 0.37 / 0.33 / 0.13 m), with no
+zero-velocity updates at all.
 
 **Standard MSCKF vs observability-constrained** (same data, seeds and
 settings; standard = `observability_constrained: false`):
@@ -1451,8 +1501,9 @@ updates after take-off never recover (final error 6.3 km).
 ### Findings
 
 1. **The camera replaces the position fixes on real data.** With no
-   position fixes, position RMSE is 0.3–0.5 m on both flights, against
-   2–5 km for the IMU alone. The best results (0.27–0.30 m RMSE) are
+   position fixes, position RMSE is 0.3–0.5 m on both flights with one
+   camera and 0.13–0.38 m with stereo, against 2–5 km for the IMU alone.
+   The best results (0.13–0.24 m RMSE, stereo) are
    comparable in size to published filter-based results on these
    sequences, which are usually reported after trajectory alignment (not
    applied here).
@@ -1474,12 +1525,26 @@ updates after take-off never recover (final error 6.3 km).
    directions (0.21 → 0.36 m and 0.59 → 0.27 m on V1_01): no accuracy claim
    is made from four runs. Position NEES (5–20) remains too high: the filter
    is still overconfident in position, for reasons not established here.
-5. **The window length question is open.** With the constraint, 20 poses
+5. **Stereo makes the end point much more accurate, but is not better
+   everywhere.** Final error falls on all four runs (1.15 → 0.26, 0.36 →
+   0.22, 0.26 → 0.12, 0.26 → 0.11 m) and the best RMSE on each flight is a
+   stereo run (0.24 m on MH_01, 0.13 m on V1_01). But RMSE is worse on one
+   run (MH_01, 20 poses: 0.30 → 0.38 m, where heading drifts to 7.7° and is
+   overconfident, NEES 21). The camera NIS moves away from 1 (0.70–2.27):
+   the 0.7 px noise was set for one camera and not re-tuned, and the
+   20-pose runs are again the least honest.
+6. **With stereo, rest detection is no longer needed.** The 11 cm baseline
+   gives depth without motion, so the clones of a stationary drone are
+   constrained by the images alone: the 15 s at rest on MH_01 that made the
+   single-camera filter diverge (6.3 km) is handled without any
+   zero-velocity update, and the results are unchanged.
+7. **The window length question is open.** With one camera and the constraint, 20 poses
    gave the lower position error on both flights (0.30 vs 0.52 m and 0.27
    vs 0.36 m) but the less honest heading. Without it, 20 poses was better
    on MH_01 and worse on V1_01. With two flights, no general choice can be
    made.
-6. **V1_01's attitude NEES (630–840) is dominated by its reference.** Its
+   With stereo, 10 poses was better on MH_01 and 20 on V1_01.
+8. **V1_01's attitude NEES (630–1320) is dominated by its reference.** Its
    tilt "error" of 2.5° is the size of the reference-attitude problem found
    in the previous sections; position on V1_01 is as good as on MH_01.
 
@@ -1494,7 +1559,8 @@ updates after take-off never recover (final error 6.3 km).
 * The camera extrinsics and intrinsics come from the dataset calibration
   and are not estimated online; as the simulation shows, an error in them
   would not be detected by the filter.
-* Only cam0 is used (no stereo), and no loop closure: the error of any
-  odometry grows without bound over longer flights.
+* No loop closure: the error of any odometry grows without bound over
+  longer flights. The stereo pixel noise was not re-tuned (camera NIS
+  0.70–2.27).
 
 Figure: `results/msckf_euroc/msckf_euroc.png`.

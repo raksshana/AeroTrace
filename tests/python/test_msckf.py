@@ -138,12 +138,12 @@ def test_null_space_residual_vanishes_for_consistent_clones_and_detects_a_pose_e
     for c in clones:
         R = quat_to_rotmat(c.q)
         pc = calib.R_BC.T @ (R.T @ (p_f - c.p) - calib.p_BC)
-        obs.append((c.cid, pc[:2] / pc[2]))
+        obs.append((c.cid, pc[:2] / pc[2], None))
     col = {c.cid: i for i, c in enumerate(clones)}
     P = np.eye(N_ERR + 6 * len(clones)) * 1e-8  # clones known to 0.1 mm / 0.1 mrad
     sigma = 1.0 / calib.intrinsics.fx
     g = _Gate()
-    r_o, H_o = _feature_rows(obs, clones, col, P, calib, sigma, MsckfConfig(), g, 0)
+    r_o, H_o = _feature_rows(obs, clones, col, P, (calib,), sigma, MsckfConfig(), g, 0)
     assert r_o.shape == (2 * 4 - 3,) and H_o.shape == (5, P.shape[0])
     assert np.max(np.abs(r_o)) < 1e-9
     assert np.all(H_o[:, :N_ERR] == 0.0)  # constraints act on the clones only
@@ -151,7 +151,7 @@ def test_null_space_residual_vanishes_for_consistent_clones_and_detects_a_pose_e
     c2 = clones[2]
     clones[2] = _Clone(2, c2.p + np.array([0.0, 0.0, 1.0]), c2.q, c2.p_lin + np.array([0.0, 0.0, 1.0]), c2.R_lin)
     g2 = _Gate()
-    out = _feature_rows(obs, clones, col, P, calib, sigma, MsckfConfig(gate_prob=0.999999), g2, 0)
+    out = _feature_rows(obs, clones, col, P, (calib,), sigma, MsckfConfig(gate_prob=0.999999), g2, 0)
     assert g2.d2[0] > 50.0 and out is None
 
 
@@ -195,7 +195,7 @@ def _feature_case(rng: np.random.Generator, lin_offset: float) -> tuple[list[_Cl
         R_lin = quat_to_rotmat(quat_multiply(q, quat_exp(rng.normal(0, lin_offset, 3))))
         clones.append(_Clone(i, p, q, p_lin, R_lin))
         pc = calib.R_BC.T @ (quat_to_rotmat(q).T @ (p_f - p) - calib.p_BC)
-        obs.append((i, pc[:2] / pc[2] + rng.normal(0, 1.0 / 458, 2)))
+        obs.append((i, pc[:2] / pc[2] + rng.normal(0, 1.0 / 458, 2), None))
     return clones, obs, calib
 
 
@@ -219,7 +219,7 @@ def test_constrained_camera_updates_carry_no_heading_or_position_information() -
     leak = {}
     for oc in (True, False):
         mc = MsckfConfig(gate_prob=1 - 1e-12, observability_constrained=oc)
-        _, H_o = _feature_rows(obs, clones, col, P, calib, sigma, mc, _Gate(), 0)
+        _, H_o = _feature_rows(obs, clones, col, P, (calib,), sigma, mc, _Gate(), 0)
         scale = np.abs(H_o).max() * np.abs(N_yaw).max()
         leak[oc] = np.abs(H_o @ N_yaw).max() / scale
         assert np.abs(H_o @ N_shift).max() < 1e-12 * np.abs(H_o).max()
@@ -291,6 +291,88 @@ def test_feature_stream_validation() -> None:
         CameraFeatureStream(t, (np.array([1, 1], dtype=np.int64), ids[1]), xy)
     with pytest.raises(ValueError, match="one ids/xy"):
         CameraFeatureStream(t, ids[:1], xy[:1])
+    right = (np.array([[0.1, 0.2], [np.nan, np.nan]]), np.zeros((1, 2)))
+    assert CameraFeatureStream(t, ids, xy, xy_right=right).xy_right is not None
+    with pytest.raises(ValueError, match="entirely NaN"):
+        CameraFeatureStream(t, ids, xy, xy_right=(np.array([[0.1, np.nan], [0.0, 0.0]]), right[1]))
+    with pytest.raises(ValueError, match="shape"):
+        CameraFeatureStream(t, ids, xy, xy_right=(np.zeros((1, 2)), right[1]))
+    with pytest.raises(ValueError, match="one xy_right"):
+        CameraFeatureStream(t, ids, xy, xy_right=right[:1])
+
+
+def test_simulated_stereo_matches_both_cameras_and_leaves_the_left_camera_unchanged() -> None:
+    c, s = _short_scenario(5.0)
+    cam = dataclasses.replace(c.camera, stereo_baseline_m=0.11)
+    feats, lm = simulate_camera(s.truth, cam, 3)
+    mono, _ = simulate_camera(s.truth, c.camera, 3)
+    assert all(np.array_equal(a, b) for a, b in zip(feats.xy, mono.xy))  # own noise stream: left unchanged
+    assert all(np.array_equal(a, b) for a, b in zip(feats.ids, mono.ids))
+    right = cam.calibration_right()
+    np.testing.assert_allclose(right.p_BC - cam.calibration().p_BC, right.R_BC @ np.array([0.11, 0.0, 0.0]))
+    noiseless = dataclasses.replace(cam, pixel_std=0.0)
+    f0, _ = simulate_camera(s.truth, noiseless, 3, landmarks=lm)
+    k = 40
+    R = quat_to_rotmat(s.truth.orientation[np.searchsorted(s.truth.t_ns, f0.t_ns[k])])
+    p = s.truth.position[np.searchsorted(s.truth.t_ns, f0.t_ns[k])]
+    # every finite right observation is the exact projection of some landmark into the right camera
+    pc = (lm - (p + R @ right.p_BC)) @ (R @ right.R_BC)
+    proj = pc[:, :2] / pc[:, 2:3]
+    xr = f0.xy_right[k]
+    ok = ~np.isnan(xr[:, 0])
+    assert ok.mean() > 0.8
+    allr = np.vstack(f0.xy_right)
+    allr = allr[~np.isnan(allr[:, 0])]
+    uv = cam.calibration().intrinsics.normalized_to_pixel(allr)
+    assert np.all(cam.calibration().intrinsics.in_image(uv, cam.border_px - 1e-6))  # right views inside the image
+    d = np.min(np.linalg.norm(xr[ok, None, :] - proj[None, pc[:, 2] > 0], axis=2), axis=1)
+    assert d.max() < 1e-9
+
+
+def test_stereo_feature_rows_use_both_cameras_and_stay_blind_to_heading() -> None:
+    rng = np.random.default_rng(8)
+    cam = dataclasses.replace(CameraSimConfig(), stereo_baseline_m=0.11, fx=460.0)
+    left = cam.calibration()
+    tilt = quat_to_rotmat(quat_exp(np.radians([0.0, 2.0, 0.5])))  # the right camera is not parallel (EuRoC: 0.8 deg)
+    right = dataclasses.replace(cam.calibration_right(), intrinsics=dataclasses.replace(left.intrinsics, fx=470.0),
+                                R_BC=cam.calibration_right().R_BC @ tilt)
+    p_f = np.array([6.0, 0.5, 1.0])
+    clones, obs = [], []
+    for i in range(3):
+        p, q = np.array([0.0, 0.3 * i, 0.05 * i]), quat_exp(rng.normal(0, 0.03, 3))
+        clones.append(_Clone(i, p, q, p + rng.normal(0, 0.02, 3), quat_to_rotmat(quat_multiply(q, quat_exp(rng.normal(0, 0.02, 3))))))
+        z = []
+        for cal in (left, right):
+            pc = cal.R_BC.T @ (quat_to_rotmat(q).T @ (p_f - p) - cal.p_BC)
+            z.append(pc[:2] / pc[2])
+        obs.append((i, z[0], z[1] if i != 1 else None))  # clone 1: no right match
+    col = {c.cid: i for i, c in enumerate(clones)}
+    P = np.eye(N_ERR + 18) * 1e-4
+    g = _Gate()
+    r_o, H_o = _feature_rows(obs, clones, col, P, (left, right), 1.0 / 460.0, MsckfConfig(), g, 0)
+    assert g.dof == [2 * 5 - 3]  # 3 left + 2 right views
+    assert np.abs(r_o).max() < 1e-9  # exact observations in both cameras
+    N = np.zeros(P.shape[0])
+    for i, c in enumerate(clones):
+        N[N_ERR + 6 * i:N_ERR + 6 * i + 3] = -_skew(c.p_lin) @ GRAVITY_W
+        N[N_ERR + 6 * i + 3:N_ERR + 6 * i + 6] = c.R_lin.T @ GRAVITY_W
+    assert np.abs(H_o @ N).max() < 1e-12 * np.abs(H_o).max() * np.abs(N).max()
+    # 1 px noise in each camera's own pixels: with right rows scaled to the left
+    # camera's units, the feature statistic averages 1 per DOF even when the
+    # focal lengths differ a lot
+    rc = dataclasses.replace(right, intrinsics=dataclasses.replace(right.intrinsics, fx=300.0))
+    Ptiny = np.eye(P.shape[0]) * 1e-12
+    mc = MsckfConfig(gate_prob=1 - 1e-12)
+    g2 = _Gate()
+    for _ in range(400):
+        noisy = [(i, z + rng.normal(0, 1 / 460.0, 2), None if zr is None else zr + rng.normal(0, 1 / 300.0, 2))
+                 for i, z, zr in obs]
+        _feature_rows(noisy, clones, col, Ptiny, (left, rc), 1.0 / 460.0, mc, g2, 0)
+    assert 0.9 < np.sum(g2.d2) / np.sum(g2.dof) < 1.1
+    # a single pose seen by both cameras can already be triangulated (baseline parallax)
+    one = [(0, obs[0][1], obs[0][2])]
+    assert _feature_rows(one, clones, col, P, (left, right), 1.0 / 460.0,
+                         MsckfConfig(min_observations=3, min_parallax_deg=0.5), _Gate(), 0) is not None
 
 
 def test_config_sections_reject_unknown_and_invalid_values() -> None:
@@ -411,6 +493,8 @@ def test_rest_detection_stops_drift_when_nothing_moves() -> None:
     h_off, st_off = run_msckf(inputs, feats, calib, c.imu_filter, c.msckf)
     h_on, st_on = run_msckf(inputs, feats, calib, c.imu_filter,
                             dataclasses.replace(c.msckf, zupt_max_disparity_px=3.0, zupt_min_frames=3))
+    with pytest.raises(ValueError, match="stereo needs"):
+        run_msckf(inputs, feats, calib, c.imu_filter, c.msckf, calib_right=calib)
     assert st_off.feature_accepted.size == 0 or st_off.accepted_per_frame.sum() == 0  # no parallax, no updates
     assert not st_off.zupt.any()
     assert st_on.zupt[3:].all() and not st_on.zupt[:3].any()  # from the third still frame on
@@ -421,11 +505,45 @@ def test_rest_detection_stops_drift_when_nothing_moves() -> None:
     assert np.linalg.norm(h_on.velocity[-1]) < 0.01
 
 
+def test_stereo_sees_depth_at_rest_and_stops_drift_without_rest_detection() -> None:
+    """Two cameras triangulate from their baseline alone, so even with no motion
+    (and rest detection off) the camera holds the IMU; one camera cannot."""
+    c, s = _hover_scenario(20.0)
+    cam = dataclasses.replace(c.camera, stereo_baseline_m=0.11, clearance_m=1.0)  # some points within a few m
+    feats, _ = simulate_camera(s.truth, cam, 4)
+    inputs = no_fixes(s.inputs)
+    mc = dataclasses.replace(c.msckf, min_parallax_deg=0.5)  # 0.11 m baseline: 0.5 deg up to 12.6 m depth
+    h_st, st = run_msckf(inputs, feats, cam.calibration(), c.imu_filter, mc, calib_right=cam.calibration_right())
+    h_mono, _ = run_msckf(inputs, dataclasses.replace(feats, xy_right=None), cam.calibration(), c.imu_filter, mc)
+    e_st, e_mono = position_errors3(s.truth, h_st), position_errors3(s.truth, h_mono)
+    assert not st.zupt.any()
+    assert e_mono[-1] > 5.0
+    assert e_st[-1] < e_st[0] + 0.1
+    assert np.linalg.norm(h_st.velocity[-1]) < 0.03
+    assert 0.8 < st.pooled_nis_per_dof < 1.3
+
+
 def test_rest_detection_does_not_fire_while_moving(flight) -> None:
     c, s, inputs, feats, h, st = flight
     _, st_on = run_msckf(inputs, feats, c.camera.calibration(), c.imu_filter,
                          dataclasses.replace(c.msckf, zupt_max_disparity_px=0.3))
     assert not st_on.zupt.any()
+
+
+def test_euroc_msckf_config_modes(tmp_path) -> None:
+    from aerotrace.config_vision import load_msckf_euroc_config
+
+    c = load_msckf_euroc_config(REPO / "configs" / "msckf_euroc.yaml")
+    assert c.modes == ("mono", "stereo", "stereo_no_rest") and c.max_epipolar_px == 1.0
+    base = (f"runs: [{REPO / 'configs' / 'euroc_mh01.yaml'}]\nimu_noise_scale: 8\n"
+            "initial_position_std: 0.05\nwindows: [10]\n")
+    f = tmp_path / "m.yaml"
+    f.write_text(base)
+    assert load_msckf_euroc_config(f).modes == ("mono",)
+    for bad in ("[mono, mono]", "[lidar]", "[]"):
+        f.write_text(base + f"modes: {bad}\n")
+        with pytest.raises(ConfigError, match="modes"):
+            load_msckf_euroc_config(f)
 
 
 def test_euroc_msckf_config_loads_and_rejects_max_clones(tmp_path) -> None:
@@ -451,7 +569,8 @@ EUROC_MH01 = REPO / "data" / "raw" / "euroc" / "MH_01_easy.zip"
 @pytest.mark.skipif(not EUROC_MH01.exists(), reason="EuRoC MH_01 not downloaded")
 def test_real_euroc_first_seconds_of_flight() -> None:
     """Real IMU + real images over the first 30 s of MH_01 (rest, then take-off):
-    rest is detected from the images, and the filter stays within decimetres."""
+    rest is detected from the images, and the filter stays within decimetres;
+    stereo does the same with rest detection switched off."""
     pytest.importorskip("cv2")
     from aerotrace.config_vision import load_msckf_euroc_config
     from aerotrace.datasets.euroc import load_euroc, load_euroc_camera
@@ -465,7 +584,9 @@ def test_real_euroc_first_seconds_of_flight() -> None:
     end_s = run_cfg.align_start_s + run_cfg.align_s + 30.0
     s = build_euroc_scenario(seq, dataclasses.replace(run_cfg, end_s=end_s, position_std=c.initial_position_std))
     cam = load_euroc_camera(run_cfg.path, "cam0")
-    feats = track_euroc(cam, s.t0_ns, s.t0_ns + int(s.inputs.imu.t_ns[-1]))
+    cam_r = load_euroc_camera(run_cfg.path, "cam1")
+    stereo = track_euroc(cam, s.t0_ns, s.t0_ns + int(s.inputs.imu.t_ns[-1]), cam_right=cam_r)
+    feats = dataclasses.replace(stereo, xy_right=None)
     h, st = run_msckf(no_fixes(s.inputs), feats, cam.calibration, scaled(fc, c.imu_noise_scale),
                       dataclasses.replace(c.msckf, max_clones=10))
     e = position_errors3(s.reference, h)
@@ -474,3 +595,18 @@ def test_real_euroc_first_seconds_of_flight() -> None:
     assert np.all(np.linalg.norm(rest[st.zupt], axis=1) < 0.03)  # only fired while the reference is at rest
     assert e.max() < 0.5
     assert 0.5 < st.pooled_nis_per_dof < 2.0
+    # stereo, with rest detection off: the baseline alone holds the drone at rest
+    assert np.mean([np.mean(~np.isnan(x[:, 0])) for x in stereo.xy_right]) > 0.6
+    from aerotrace.vision.camera import essential, relative_pose, sampson_distance
+    cl, cr = cam.calibration, cam_r.calibration
+    E = essential(*relative_pose(cl.R_BC, cl.p_BC, cr.R_BC, cr.p_BC))
+    xl, xr = np.vstack(stereo.xy), np.vstack(stereo.xy_right)
+    m = ~np.isnan(xr[:, 0])
+    one = np.ones((int(m.sum()), 1))
+    assert np.all(sampson_distance(E, np.hstack([xl[m], one]), np.hstack([xr[m], one])) * cl.intrinsics.fx < 1.0)
+    h2, st2 = run_msckf(no_fixes(s.inputs), stereo, cam.calibration, scaled(fc, c.imu_noise_scale),
+                        dataclasses.replace(c.msckf, max_clones=10, zupt_max_disparity_px=0.0),
+                        calib_right=cam_r.calibration)
+    assert not st2.zupt.any()
+    assert position_errors3(s.reference, h2).max() < 0.5
+    assert 0.4 < st2.pooled_nis_per_dof < 2.5

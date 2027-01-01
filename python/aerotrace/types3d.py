@@ -340,12 +340,17 @@ class CameraFeatureStream:
     Attributes:
         t_ns: (F,) frame times, integer ns (on the IMU grid).
         ids: F arrays (n_k,) of int64 track ids.
-        xy: F arrays (n_k, 2) of normalized coordinates.
+        xy: F arrays (n_k, 2) of normalized coordinates (left / only camera).
+        xy_right: optional stereo partner: F arrays (n_k, 2), the same
+            features in a second camera at the same instant, in that
+            camera's normalized coordinates; a row of NaN where the feature
+            was not found there. None for a single camera.
     """
 
     t_ns: IntArray
     ids: tuple[IntArray, ...]
     xy: tuple[FloatArray, ...]
+    xy_right: tuple[FloatArray, ...] | None = None
 
     def __post_init__(self) -> None:
         _check_times(self.t_ns, "CameraFeatureStream")
@@ -358,6 +363,16 @@ class CameraFeatureStream:
                 raise ValueError(f"frame {i}: duplicate feature ids")
             _check_rows(xy, ids.size, 2, f"frame {i} xy")
             _freeze(ids, xy)
+        if self.xy_right is not None:
+            if len(self.xy_right) != self.t_ns.size:
+                raise ValueError("CameraFeatureStream: one xy_right entry per frame required")
+            for i, (ids, xr) in enumerate(zip(self.ids, self.xy_right)):
+                if not isinstance(xr, np.ndarray) or xr.shape != (ids.size, 2) or xr.dtype != np.float64:
+                    raise ValueError(f"frame {i}: xy_right must be float64 of shape ({ids.size}, 2)")
+                nan = np.isnan(xr)
+                if np.any(nan[:, 0] != nan[:, 1]) or np.any(np.isinf(xr)):
+                    raise ValueError(f"frame {i}: xy_right rows must be finite or entirely NaN")
+                _freeze(xr)
         _freeze(self.t_ns)
 
     def __len__(self) -> int:
